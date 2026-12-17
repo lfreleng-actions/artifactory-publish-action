@@ -72,7 +72,7 @@ runs:
     - name: 'Setup JFrog CLI'
       if: steps.validate.outputs.dry_run == 'false'
       # yamllint disable-line rule:line-length
-      uses: jfrog/setup-jfrog-cli@49e6499259d3300095fb184a0f6c137d1d56693b  # v5.3.6
+      uses: jfrog/setup-jfrog-cli@6675b0cafba62cbd35fa7ea400b8add57b450719  # v5.3.7
       # Installs the CLI only: publish.sh configures its own private
       # server entry, so no credentials here and no default changes
       # It reads JF_URL, JF_USER, JF_PASSWORD, JF_ACCESS_TOKEN and any
