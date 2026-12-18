@@ -60,7 +60,7 @@ jobs:
         shell: bash
         run: python3 -m unittest discover -s tests -p 'test_*.py'
 
-      # Same CLI version as action.yaml; no server, no credentials
+      # CLI is used only by the legacy publish.sh checks below.
       - name: "Install JFrog CLI"
         # yamllint disable-line rule:line-length
         uses: jfrog/setup-jfrog-cli@49e6499259d3300095fb184a0f6c137d1d56693b  # v5.3.6
@@ -155,10 +155,18 @@ jobs:
         env:
           OUTCOME: ${{ steps.caller-env.outputs.outcome }}
           NOT_ATTEMPTED: ${{ steps.caller-env.outputs.not_attempted_count }}
+          FAILED_COUNT: ${{ steps.caller-env.outputs.failed_count }}
+          FAILED_FILES: ${{ steps.caller-env.outputs.failed_files }}
         run: |
-          # The repository check fails before uploads; caller state survives
-          if [ "$OUTCOME" != "failed" ] || [ "$NOT_ATTEMPTED" != "2" ]; then
-            echo "Error: expected 2 not-attempted files after failure ❌"
+          # A repository-check failure leaves both selected paths unuploaded
+          EXPECTED_FILES='["libs-release-local/org/example/app/1.0.0/'
+          EXPECTED_FILES+='app-1.0.0.jar","libs-release-local/org/example/app/1.0.0/'
+          EXPECTED_FILES+='app-1.0.0.pom"]'
+          if [ "$OUTCOME" != "failed" ] || \
+            [ "$NOT_ATTEMPTED" != "2" ] || \
+            [ "$FAILED_COUNT" != "2" ] || \
+            [ "$FAILED_FILES" != "$EXPECTED_FILES" ]; then
+            echo "Error: expected both selected files to be not attempted ❌"
             exit 1
           fi
           ids="$(jf config show | sed -n 's/^Server ID:[[:space:]]*//p')"

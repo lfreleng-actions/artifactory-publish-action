@@ -65,6 +65,7 @@ class RestPublisherTests(unittest.TestCase):
         ArtifactoryHandler.drop_put_response = False
         ArtifactoryHandler.response_delay = 0
         ArtifactoryHandler.response_trickle_delay = 0
+        ArtifactoryHandler.truncated_responses = 0
 
     @override
     def tearDown(self) -> None:
@@ -153,15 +154,18 @@ class RestPublisherTests(unittest.TestCase):
         )
         self.assertEqual(
             int(outputs["failed_count"]),
-            sum(item["outcome"] == "failed" for item in items),
+            sum(item["outcome"] in ("failed", "not_attempted") for item in items),
         )
         self.assertEqual(
             int(outputs["selected_count"]),
             int(outputs["already_present_count"])
-            + int(outputs["not_attempted_count"])
             + int(outputs["publication_count"])
             + int(outputs["failed_count"])
             + int(outputs["dry_run_count"]),
+        )
+        self.assertLessEqual(
+            int(outputs["not_attempted_count"]),
+            int(outputs["failed_count"]),
         )
         required_fields = {
             "id",
@@ -362,15 +366,27 @@ class RestPublisherTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         summary_text = self.summary.read_text(encoding="utf-8")
-        self.assertIn(
-            f"Target: <code>{self.fixture.url}/artifactory/repo/org/team</code>",
-            summary_text,
-        )
+        self.assertIn("Target: <code>unavailable", summary_text)
         self.assertIn("Mode: **live**", summary_text)
         self.assertIn("Selected files: 0", summary_text)
         self.assertIn("Not attempted files: 0", summary_text)
         self.assertIn("Previewed files: 0", summary_text)
-        self.assertIn("Failed files: 0", summary_text)
+        self.assertIn("Not uploaded files: 0", summary_text)
+
+    def test_validation_failure_summary_does_not_expose_url_credentials(self) -> None:
+        result = self.run_publisher(
+            INPUT_ARTIFACTORY_URL=(
+                "https://user:password@example.test/?token=query-secret"
+            ),
+            INPUT_ACCESS_TOKEN="",
+            INPUT_SUMMARY="true",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        summary_text = self.summary.read_text(encoding="utf-8")
+        self.assertNotIn("user", summary_text)
+        self.assertNotIn("password", summary_text)
+        self.assertNotIn("query-secret", summary_text)
+        self.assertIn("Target: <code>unavailable", summary_text)
 
     def test_empty_selection_fails_and_sets_outputs(self) -> None:
         result = self.run_publisher(INPUT_FILE_PATTERN="*.pom")
@@ -397,11 +413,27 @@ class RestPublisherTests(unittest.TestCase):
                 )
             )
             self.assertEqual(self.outputs()["not_attempted_count"], "1")
+            self.assertEqual(self.outputs()["failed_count"], "1")
+            self.assertEqual(
+                json.loads(self.outputs()["failed_files"]),
+                ["repo/artifact.jar"],
+            )
             self.assertEqual(self.result_items()[0]["outcome"], "not_attempted")
             self.assertIn(
                 "Not attempted files: 1",
                 self.summary.read_text(encoding="utf-8"),
             )
+
+    def test_maven_format_accepts_gradle_repository(self) -> None:
+        ArtifactoryHandler.repository = {"rclass": "local", "packageType": "gradle"}
+
+        result = self.run_publisher()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs()["outcome"], "published")
+        self.assertTrue(
+            any(request["method"] == "PUT" for request in ArtifactoryHandler.requests)
+        )
 
     def test_identical_and_different_existing_files_obey_all_policies(self) -> None:
         target = "/artifactory/repo/artifact.jar"
@@ -441,6 +473,126 @@ class RestPublisherTests(unittest.TestCase):
         self.assertEqual(self.outputs()["publication_count"], "1")
         self.assertEqual(self.outputs()["failed_count"], "1")
         self.assert_counts_consistent()
+
+    def test_default_policy_updates_different_maven_metadata(self) -> None:
+        metadata = self.source / "org" / "example" / "app" / "maven-metadata.xml"
+        metadata.parent.mkdir(parents=True)
+        _ = metadata.write_bytes(b"<metadata>new version</metadata>")
+        ArtifactoryHandler.stored = {
+            "/artifactory/repo/org/example/app/maven-metadata.xml": (
+                b"<metadata>old version</metadata>"
+            )
+        }
+
+        result = self.run_publisher()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        item = next(
+            item
+            for item in self.result_items()
+            if item["source"] == "org/example/app/maven-metadata.xml"
+        )
+        self.assertEqual(item["outcome"], "published")
+        self.assertIn(
+            "/artifactory/repo/org/example/app/maven-metadata.xml",
+            [
+                request["path"]
+                for request in ArtifactoryHandler.requests
+                if request["method"] == "PUT"
+            ],
+        )
+        self.assert_counts_consistent()
+
+    def test_default_policy_skips_identical_maven_metadata(self) -> None:
+        metadata = self.source / "org" / "example" / "app" / "maven-metadata.xml"
+        metadata.parent.mkdir(parents=True)
+        content = b"<metadata>same version</metadata>"
+        _ = metadata.write_bytes(content)
+        target = "/artifactory/repo/org/example/app/maven-metadata.xml"
+        ArtifactoryHandler.stored = {target: content}
+
+        result = self.run_publisher()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        item = next(
+            item
+            for item in self.result_items()
+            if item["source"] == "org/example/app/maven-metadata.xml"
+        )
+        self.assertEqual(item["outcome"], "already_present")
+        self.assertNotIn(
+            target,
+            [
+                request["path"]
+                for request in ArtifactoryHandler.requests
+                if request["method"] == "PUT"
+            ],
+        )
+        self.assert_counts_consistent()
+
+    def test_retry_attempts_get_independent_deadlines(self) -> None:
+        program = """
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+import publish_rest
+
+url = sys.argv[2]
+parsed = urlsplit(url)
+publish_rest.REQUEST_DEADLINE_SECONDS = 0.05
+publish_rest.RETRY_ATTEMPTS = 2
+publish_rest.RETRY_DELAYS = (0.01,)
+client = publish_rest.RestClient(
+    publish_rest.Config(
+        url=url,
+        host=parsed.hostname or "",
+        port=parsed.port or 443,
+        base_path="",
+        repository="repo",
+        source=Path(sys.argv[3]),
+        upload_path="",
+        dry_run=False,
+        token="test-token",
+        repository_format="maven",
+        file_pattern="*",
+        if_exists="skip_identical",
+        summary=False,
+    )
+)
+attempts = 0
+
+def request_once(method, target, headers, body_path, reconcile_upload, started_at):
+    global attempts
+    attempts += 1
+    time.sleep(0.03)
+    if time.monotonic() - started_at >= publish_rest.REQUEST_DEADLINE_SECONDS:
+        raise TimeoutError("request deadline exceeded")
+    return publish_rest.Response(500 if attempts == 1 else 200, b"")
+
+with patch.object(client, "_request_once", side_effect=request_once):
+    response = client.request("GET", "api/repositories/repo")
+assert response.status == 200
+assert attempts == 2
+"""
+        result = subprocess.run(
+            [
+                "python3",
+                "-c",
+                program,
+                str(ROOT / "scripts"),
+                self.fixture.url,
+                str(self.source),
+            ],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_overwrite_does_not_require_remote_sha256(self) -> None:
         ArtifactoryHandler.stored = {"/artifactory/repo/artifact.jar": b"older-content"}
@@ -568,6 +720,422 @@ raise SystemExit(1)
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_get_respects_the_configured_socket_timeout(self) -> None:
+        ArtifactoryHandler.response_delay = 0.2
+        program = """
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+sys.path.insert(0, sys.argv[1])
+import publish_rest
+
+url = sys.argv[2]
+parsed = urlsplit(url)
+publish_rest.SOCKET_TIMEOUT_SECONDS = 0.05
+publish_rest.REQUEST_DEADLINE_SECONDS = 1
+publish_rest.RETRY_ATTEMPTS = 1
+client = publish_rest.RestClient(
+    publish_rest.Config(
+        url=url,
+        host=parsed.hostname or "",
+        port=parsed.port or 443,
+        base_path="",
+        repository="repo",
+        source=Path(sys.argv[3]),
+        upload_path="",
+        dry_run=False,
+        token="test-token",
+        repository_format="maven",
+        file_pattern="*",
+        if_exists="skip_identical",
+        summary=False,
+    )
+)
+started = time.monotonic()
+try:
+    client.request("GET", "api/repositories/repo")
+except publish_rest.RequestFailure:
+    pass
+else:
+    raise SystemExit("idle GET exceeded the configured socket timeout")
+assert time.monotonic() - started < 0.15
+"""
+        env = os.environ.copy()
+        env["SSL_CERT_FILE"] = str(self.fixture.cert)
+        result = subprocess.run(
+            [
+                "python3",
+                "-c",
+                program,
+                str(ROOT / "scripts"),
+                self.fixture.url,
+                str(self.source),
+            ],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tls_handshake_uses_the_bounded_active_socket(self) -> None:
+        program = """
+import socket
+import sys
+import time
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+import publish_transport
+
+active_socket = [None]
+
+class RawSocket:
+    def __init__(self):
+        self.timeouts = []
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+
+    def connect(self, address):
+        time.sleep(0.05)
+
+    def close(self):
+        pass
+
+class TLSSocket:
+    def __init__(self):
+        self.timeouts = []
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+
+    def do_handshake(self):
+        assert active_socket[0] is self
+
+class TLSContext:
+    def wrap_socket(self, request_socket, *, server_hostname, do_handshake_on_connect):
+        assert do_handshake_on_connect is False
+        return tls_socket
+
+raw_socket = RawSocket()
+tls_socket = TLSSocket()
+connection = publish_transport.DeadlineHTTPSConnection(
+    "example.invalid",
+    443,
+    context=TLSContext(),
+    timeout=1.0,
+    deadline_at=time.monotonic() + 0.2,
+    active_socket=active_socket,
+)
+with patch.object(
+    publish_transport.socket,
+    "getaddrinfo",
+    return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443))],
+), patch.object(publish_transport.socket, "socket", return_value=raw_socket):
+    connection.connect()
+
+assert active_socket[0] is tls_socket
+assert tls_socket.timeouts[0] < raw_socket.timeouts[0] - 0.02
+"""
+        result = subprocess.run(
+            [
+                "python3",
+                "-c",
+                program,
+                str(ROOT / "scripts"),
+            ],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_deadline_interrupt_does_not_close_connection_from_timer_thread(
+        self,
+    ) -> None:
+        program = """
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+import publish_rest
+
+url = sys.argv[2]
+source = Path(sys.argv[3])
+parsed = urlsplit(url)
+publish_rest.RETRY_ATTEMPTS = 1
+client = publish_rest.RestClient(
+    publish_rest.Config(
+        url=url,
+        host=parsed.hostname or "",
+        port=parsed.port or 443,
+        base_path="",
+        repository="repo",
+        source=source.parent,
+        upload_path="",
+        dry_run=False,
+        token="test-token",
+        repository_format="maven",
+        file_pattern="*",
+        if_exists="skip_identical",
+        summary=False,
+    )
+)
+
+class RequestSocket:
+    interrupted = False
+
+    def shutdown(self, how):
+        self.interrupted = True
+
+    def settimeout(self, value):
+        pass
+
+class Response:
+    status = 500
+    length = 0
+
+    def read(self, size):
+        return b""
+
+connections = []
+timers = []
+
+class Connection:
+    def __init__(self, active_socket):
+        self.sock = RequestSocket()
+        self.close_count = 0
+        self.active_socket = active_socket
+        self.active_socket[0] = self.sock
+        connections.append(self)
+
+    def putrequest(self, *args, **kwargs):
+        pass
+
+    def putheader(self, *args):
+        pass
+
+    def endheaders(self):
+        timers[0].fire()
+
+    def send(self, chunk):
+        if self.sock is None:
+            raise AttributeError("connection socket was cleared")
+        if self.sock.interrupted:
+            raise BrokenPipeError("deadline interrupted sending")
+
+    def getresponse(self):
+        return Response()
+
+    def close(self):
+        self.close_count += 1
+        self.sock = None
+
+class Timer:
+    def __init__(self, interval, function, args):
+        self.function = function
+        self.args = args
+        timers.append(self)
+
+    def start(self):
+        pass
+
+    def cancel(self):
+        pass
+
+    def fire(self):
+        self.function(*self.args)
+
+def create_connection(*args, **kwargs):
+    return Connection(kwargs["active_socket"])
+
+with mock.patch(
+    "publish_rest.DeadlineHTTPSConnection", side_effect=create_connection
+), mock.patch("publish_rest.threading.Timer", Timer):
+    checksums = client._checksums(source)
+    try:
+        client.request(
+            "PUT",
+            "repo/artifact.jar",
+            body_path=source,
+            checksums=checksums,
+        )
+    except publish_rest.RequestFailure:
+        pass
+    else:
+        raise SystemExit("interrupted request unexpectedly succeeded")
+
+connection = connections[0]
+if connection.close_count != 1:
+    raise SystemExit("timer thread closed the connection")
+if connection.sock is not None:
+    raise SystemExit("request thread did not close the connection")
+"""
+        result = subprocess.run(
+            [
+                "python3",
+                "-c",
+                program,
+                str(ROOT / "scripts"),
+                self.fixture.url,
+                str(self.source / "artifact.jar"),
+            ],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_socket_creation_failure_tries_next_address(self) -> None:
+        program = """
+import errno
+import socket
+import sys
+import time
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+import publish_transport
+
+active_socket = [None]
+
+class RawSocket:
+    def settimeout(self, value):
+        pass
+
+    def connect(self, address):
+        pass
+
+    def close(self):
+        pass
+
+class TLSSocket:
+    def settimeout(self, value):
+        pass
+
+    def do_handshake(self):
+        pass
+
+class TLSContext:
+    def wrap_socket(self, request_socket, *, server_hostname, do_handshake_on_connect):
+        return tls_socket
+
+raw_socket = RawSocket()
+tls_socket = TLSSocket()
+connection = publish_transport.DeadlineHTTPSConnection(
+    "example.invalid",
+    443,
+    context=TLSContext(),
+    timeout=1.0,
+    deadline_at=time.monotonic() + 1.0,
+    active_socket=active_socket,
+)
+addresses = [
+    (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", 443, 0, 0)),
+    (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443)),
+]
+with patch.object(
+    publish_transport.socket, "getaddrinfo", return_value=addresses
+), patch.object(
+    publish_transport.socket,
+    "socket",
+    side_effect=[OSError(errno.EAFNOSUPPORT, "unsupported family"), raw_socket],
+) as create_socket:
+    connection.connect()
+
+assert create_socket.call_count == 2
+assert active_socket[0] is tls_socket
+"""
+        result = subprocess.run(
+            [
+                "python3",
+                "-c",
+                program,
+                str(ROOT / "scripts"),
+            ],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_request_deadline_bounds_slow_hostname_resolution(self) -> None:
+        program = """
+import socket
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+import publish_rest
+
+url = sys.argv[2]
+parsed = urlsplit(url)
+publish_rest.REQUEST_DEADLINE_SECONDS = 0.1
+publish_rest.RETRY_ATTEMPTS = 1
+client = publish_rest.RestClient(
+    publish_rest.Config(
+        url=url,
+        host=parsed.hostname or "",
+        port=parsed.port or 443,
+        base_path="",
+        repository="repo",
+        source=Path(sys.argv[3]),
+        upload_path="",
+        dry_run=False,
+        token="test-token",
+        repository_format="maven",
+        file_pattern="*",
+        if_exists="skip_identical",
+        summary=False,
+    )
+)
+real_getaddrinfo = socket.getaddrinfo
+
+def slow_getaddrinfo(*args, **kwargs):
+    time.sleep(1)
+    return real_getaddrinfo(*args, **kwargs)
+
+started = time.monotonic()
+with patch("publish_rest.socket.getaddrinfo", side_effect=slow_getaddrinfo):
+    try:
+        client.request("GET", "api/repositories/repo")
+    except publish_rest.RequestFailure:
+        pass
+    else:
+        raise SystemExit("slow hostname resolution unexpectedly succeeded")
+assert time.monotonic() - started < 0.5
+"""
+        env = os.environ.copy()
+        env["SSL_CERT_FILE"] = str(self.fixture.cert)
+        result = subprocess.run(
+            [
+                "python3",
+                "-c",
+                program,
+                str(ROOT / "scripts"),
+                self.fixture.url,
+                str(self.source),
+            ],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_request_deadline_interrupts_a_trickling_response(self) -> None:
         ArtifactoryHandler.response_trickle_delay = 0.03
@@ -736,7 +1304,7 @@ response = mock.MagicMock()
 response.status = 403
 connection.getresponse.return_value = response
 with mock.patch(
-    "publish_rest.http.client.HTTPSConnection", return_value=connection
+    "publish_rest.DeadlineHTTPSConnection", return_value=connection
 ) as constructor:
     with mock.patch.object(
         client, "_send_body", side_effect=BrokenPipeError("early rejection")
@@ -826,6 +1394,18 @@ if response.read.called:
             1,
         )
         self.assertEqual(self.result_items()[0]["outcome"], "failed")
+
+    def test_retries_a_truncated_sized_response(self) -> None:
+        ArtifactoryHandler.truncated_responses = 1
+        result = self.run_publisher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        repository_checks = [
+            request
+            for request in ArtifactoryHandler.requests
+            if request["path"] == "/artifactory/api/repositories/repo"
+        ]
+        self.assertEqual(len(repository_checks), 2)
+        self.assertEqual(self.outputs()["outcome"], "published")
 
     def test_each_path_segment_is_percent_encoded(self) -> None:
         _ = (self.source / "a #&.jar").write_bytes(b"unusual")

@@ -34,6 +34,7 @@ class ArtifactoryHandler(http.server.BaseHTTPRequestHandler):
     drop_put_response: ClassVar[bool] = False
     response_delay: ClassVar[float] = 0
     response_trickle_delay: ClassVar[float] = 0
+    truncated_responses: ClassVar[int] = 0
 
     def _record(self, body: bytes = b"") -> None:
         self.requests.append(
@@ -57,6 +58,11 @@ class ArtifactoryHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             if body:
+                if self.truncated_responses:
+                    type(self).truncated_responses -= 1
+                    self.close_connection = True
+                    _ = self.wfile.write(body[: max(1, len(body) // 2)])
+                    return
                 if self.response_trickle_delay:
                     for byte in body:
                         _ = self.wfile.write(bytes((byte,)))

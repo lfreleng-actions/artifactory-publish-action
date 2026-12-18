@@ -12,86 +12,29 @@ import socket
 import ssl
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import cast, final
 from urllib.parse import quote, quote_from_bytes
+
+from publish_transport import (  # pyright: ignore[reportImplicitRelativeImport]
+    DeadlineHTTPSConnection,
+)
+from publish_types import (  # pyright: ignore[reportImplicitRelativeImport]
+    Config,
+    ItemResult,
+    PublishError,
+    RemoteStateUnknown,
+    RequestFailure,
+    Response,
+    SelectedFile,
+)
 
 RETRY_DELAYS = (2, 4, 8)
 RETRY_ATTEMPTS = 4
 CHUNK_SIZE = 1024 * 1024
 SOCKET_TIMEOUT_SECONDS = 30
 REQUEST_DEADLINE_SECONDS = 300
-
-
-class PublishError(Exception):
-    """An expected validation or remote service failure."""
-
-
-class RequestFailure(PublishError):
-    """An Artifactory request failed after the retry policy."""
-
-
-class RemoteStateUnknown(RequestFailure):
-    """An upload may have succeeded but its remote state could not be verified."""
-
-
-@dataclass(frozen=True)
-class Config:
-    """Validated publisher inputs."""
-
-    url: str
-    host: str
-    port: int
-    base_path: str
-    repository: str
-    source: Path
-    upload_path: str
-    dry_run: bool
-    token: str
-    repository_format: str
-    file_pattern: str
-    if_exists: str
-    summary: bool
-
-
-@dataclass(frozen=True)
-class SelectedFile:
-    """A selected source file and its repository-relative name."""
-
-    path: Path
-    relative: str
-
-
-@dataclass
-class ItemResult:
-    """The result of processing one selected file."""
-
-    path: str
-    outcome: str
-    digest: str | None = None
-    reason: str | None = None
-    detail: str | None = None
-
-    def as_json(self, destination: str) -> dict[str, str | None]:
-        """Return the complete publishing-standard result object."""
-        return {
-            "id": self.path,
-            "source": self.path,
-            "destination": destination,
-            "outcome": self.outcome,
-            "digest": self.digest,
-            "reason": self.reason,
-            "detail": self.detail,
-        }
-
-
-@dataclass(frozen=True)
-class Response:
-    """A small Artifactory API response."""
-
-    status: int
-    body: bytes
+MAVEN_PACKAGE_TYPES = frozenset({"maven", "gradle", "ivy", "sbt"})
 
 
 @final
@@ -181,18 +124,17 @@ class RestClient:
         remaining = REQUEST_DEADLINE_SECONDS - (time.monotonic() - started_at)
         if remaining <= 0:
             raise RequestFailure("request deadline exceeded")
-        connection = http.client.HTTPSConnection(
+        active_socket: list[socket.socket | None] = [None]
+        connection = DeadlineHTTPSConnection(
             self.config.host,
             self.config.port,
             context=ssl.create_default_context(),
             timeout=min(SOCKET_TIMEOUT_SECONDS, remaining),
+            deadline_at=started_at + REQUEST_DEADLINE_SECONDS,
+            active_socket=active_socket,
         )
-        active_socket: list[socket.socket | None] = [None]
 
-        def abort_request(
-            active_connection: http.client.HTTPSConnection,
-            request_sockets: list[socket.socket | None],
-        ) -> None:
+        def abort_request(request_sockets: list[socket.socket | None]) -> None:
             request_socket = request_sockets[0]
             if request_socket is not None:
                 try:
@@ -201,10 +143,9 @@ class RestClient:
                     logging.getLogger(__name__).debug(
                         "could not interrupt request socket at deadline: %s", exc
                     )
-            active_connection.close()
 
         deadline_timer = threading.Timer(
-            remaining, abort_request, args=(connection, active_socket)
+            remaining, abort_request, args=(active_socket,)
         )
         deadline_timer.daemon = True
         deadline_timer.start()
@@ -244,6 +185,8 @@ class RestClient:
             result_body = bytearray()
             while chunk := response.read(CHUNK_SIZE):
                 result_body.extend(chunk)
+            if response.length is not None and response.length > 0:
+                raise http.client.IncompleteRead(b"", response.length)
             if time.monotonic() - started_at >= REQUEST_DEADLINE_SECONDS:
                 raise TimeoutError("request deadline exceeded")
             return Response(status=response.status, body=bytes(result_body))
@@ -273,10 +216,10 @@ class RestClient:
     ) -> Response:
         """Send an authenticated API request, retrying connection and 5xx errors."""
         target = self._request_target(endpoint)
-        started_at = time.monotonic()
         headers = self._request_headers(body_path, checksums)
         last_error: str | None = None
         for attempt in range(RETRY_ATTEMPTS):
+            started_at = time.monotonic()
             try:
                 result = self._request_once(
                     method,
@@ -321,10 +264,15 @@ class RestClient:
                 f"repository '{self.config.repository}' must not be remote"
             )
         package_type = str(repository.get("packageType", "")).lower()
-        if package_type != self.config.repository_format:
-            raise PublishError(
-                f"repository '{self.config.repository}' has packageType '{package_type}', expected '{self.config.repository_format}'"
-            )
+        if self.config.repository_format == "maven":
+            accepted_types = MAVEN_PACKAGE_TYPES
+            expected = "a Maven-layout repository (maven, gradle, ivy, or sbt)"
+        else:
+            accepted_types = frozenset({"generic"})
+            expected = "generic"
+        if package_type not in accepted_types:
+            message = f"repository {self.config.repository!r} has packageType {package_type!r}, expected {expected}"
+            raise PublishError(message)
 
     @staticmethod
     def _checksums(path: Path) -> dict[str, str]:
@@ -353,50 +301,16 @@ class RestClient:
     def _upload_path(self, relative: str) -> str:
         return self._encoded_path(self.repository_path(relative))
 
-    def publish_file(self, selected: SelectedFile) -> ItemResult:
-        """Check existence and publish one selected file if required."""
-        checksums = self._checksums(selected.path)
-        storage_endpoint = self._storage_path(selected.relative)
-        storage = self.request("GET", storage_endpoint)
-        if storage.status == 200:
-            if self.config.if_exists == "overwrite":
-                pass
-            else:
-                value = self._response_json(storage)
-                remote_checksums = value.get("checksums")
-                if not isinstance(remote_checksums, dict):
-                    return ItemResult(
-                        selected.relative,
-                        "failed",
-                        reason="remote_state_unknown",
-                        detail="Storage response did not contain checksums",
-                    )
-                checksums_value = cast(dict[str, object], remote_checksums)
-                remote_sha256 = checksums_value.get("sha256")
-                if not isinstance(remote_sha256, str):
-                    return ItemResult(
-                        selected.relative,
-                        "failed",
-                        reason="remote_state_unknown",
-                        detail="Storage response did not contain SHA-256",
-                    )
-                identical = remote_sha256.lower() == checksums["sha256"]
-                if self.config.if_exists == "skip_identical" and identical:
-                    return ItemResult(
-                        selected.relative,
-                        "already_present",
-                        reason="exists_identical",
-                    )
-                if self.config.if_exists == "fail":
-                    reason = "exists_identical" if identical else "exists_different"
-                    return ItemResult(selected.relative, "failed", reason=reason)
-                if self.config.if_exists == "skip_identical":
-                    return ItemResult(
-                        selected.relative,
-                        "failed",
-                        reason="exists_different",
-                    )
-        elif storage.status != 404:
+    def _existing_result(
+        self,
+        selected: SelectedFile,
+        storage: Response,
+        checksums: dict[str, str],
+    ) -> ItemResult | None:
+        """Return a terminal result when the existing path blocks an upload."""
+        if storage.status == 404:
+            return None
+        if storage.status != 200:
             return ItemResult(
                 selected.relative,
                 "failed",
@@ -405,6 +319,65 @@ class RestClient:
                 ),
                 detail=f"Artifactory returned HTTP {storage.status}",
             )
+        if self.config.if_exists == "overwrite":
+            return None
+
+        value = self._response_json(storage)
+        remote_checksums = value.get("checksums")
+        is_maven_metadata = (
+            self.config.repository_format == "maven"
+            and selected.relative.rsplit("/", 1)[-1] == "maven-metadata.xml"
+        )
+        refresh_metadata = (
+            self.config.if_exists == "skip_identical" and is_maven_metadata
+        )
+        if not isinstance(remote_checksums, dict):
+            if refresh_metadata:
+                return None
+            return ItemResult(
+                selected.relative,
+                "failed",
+                reason="remote_state_unknown",
+                detail="Storage response did not contain checksums",
+            )
+
+        remote_sha256 = cast(dict[str, object], remote_checksums).get("sha256")
+        if not isinstance(remote_sha256, str):
+            if refresh_metadata:
+                return None
+            return ItemResult(
+                selected.relative,
+                "failed",
+                reason="remote_state_unknown",
+                detail="Storage response did not contain SHA-256",
+            )
+
+        identical = remote_sha256.lower() == checksums["sha256"]
+        if self.config.if_exists == "skip_identical" and identical:
+            return ItemResult(
+                selected.relative,
+                "already_present",
+                reason="exists_identical",
+            )
+        if self.config.if_exists == "fail":
+            reason = "exists_identical" if identical else "exists_different"
+            return ItemResult(selected.relative, "failed", reason=reason)
+        if self.config.if_exists == "skip_identical" and not is_maven_metadata:
+            return ItemResult(
+                selected.relative,
+                "failed",
+                reason="exists_different",
+            )
+        return None
+
+    def publish_file(self, selected: SelectedFile) -> ItemResult:
+        """Check existence and publish one selected file if required."""
+        checksums = self._checksums(selected.path)
+        storage_endpoint = self._storage_path(selected.relative)
+        storage = self.request("GET", storage_endpoint)
+        existing_result = self._existing_result(selected, storage, checksums)
+        if existing_result is not None:
+            return existing_result
 
         response = self.request(
             "PUT",

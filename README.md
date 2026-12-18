@@ -57,8 +57,11 @@ steps:
 A signed tag triggers the build; `mvn deploy` writes to a local
 directory, then the action uploads that tree. Uploads go file by file:
 a failed step can leave a partial version behind; `failed_files` lists
-the files that failed. Re-running with the default policy skips
-identical files and publishes missing ones.
+all selected files that were not uploaded, including files not attempted
+after a run-level failure. Re-running with the default policy skips
+identical files and publishes missing ones. Maven trees containing
+`maven-metadata.xml` may refresh that file on a re-run, which requires
+Delete permission; plan for this on every re-run and future release.
 
 The action does not check tag signatures, and `tags: ['v*']` matches by
 name, so any push of a `v*` tag runs this job. Enforce signing
@@ -153,19 +156,22 @@ on pull requests.
 
 The access token needs Deploy on the target repository. By default,
 `if_exists: skip_identical` compares remote and local SHA-256 checksums:
-the action leaves identical files untouched, so a re-run succeeds with Deploy
-permission alone. `if_exists: overwrite` uploads over existing files
-and needs Delete permission. In a JFrog project, the
-Developer role grants Deploy but not Delete.
+the action leaves identical files untouched, so re-running a generic tree
+or a Maven tree without metadata succeeds with Deploy permission alone.
+`if_exists: overwrite` uploads over existing files and needs Delete
+permission. In a JFrog project, the Developer role grants Deploy but
+not Delete.
 
 `if_exists: fail` fails for any existing path. `skip_identical` skips an
 identical file but fails if its contents differ; `overwrite` uploads
 files regardless of whether their contents match.
 
-Maven uploads `maven-metadata.xml`. On a snapshot repository, a later
-deploy changes its contents, so the default policy
-fails that file with `exists_different`; set `if_exists: overwrite` for
-that workflow.
+Maven uploads `maven-metadata.xml`; Maven deploys commonly update its
+`lastUpdated` value, including on re-runs. Under the default
+`skip_identical` policy, the action uploads changed metadata so
+Artifactory can keep the new version list. A Maven tree containing this
+file needs Delete permission on re-runs and later releases.
+`if_exists: fail` still fails when metadata already exists.
 
 ## Inputs
 
@@ -200,11 +206,14 @@ The action matches `file_pattern` against each filename and keeps each
 selected file's directory layout. A dry run performs no network request and
 does not need a token; each selected result has outcome `previewed`.
 Before a live upload, the action checks that the target repository
-exists, is not remote and has the requested repository format.
+exists and is not remote. `repository_format: maven` accepts Artifactory's
+`maven`, `gradle`, `ivy` and `sbt` package types, which use Maven layout;
+`generic` requires Artifactory's `generic` package type.
 The action retries connection and server errors up to four attempts,
 waiting 2, 4 and 8 seconds between retries, but does not retry client errors.
 Socket operations time out after 30 seconds, and each HTTP request has a
-300-second deadline covering upload streaming and response reads.
+300-second deadline for upload streaming and response reads. Each retry
+attempt gets its own deadline; retry delays do not consume it.
 
 ## Outputs
 
@@ -220,8 +229,8 @@ Socket operations time out after 30 seconds, and each HTTP request has a
 | results               | The same one-line JSON when it fits the combined output limit            |
 | publication_count     | Number of files uploaded                                                 |
 | published_files       | JSON array of uploaded repository paths                                  |
-| failed_count          | Number of selected files that failed                                     |
-| failed_files          | JSON array of repository paths for failed files                          |
+| failed_count          | Number of selected files not uploaded, including not attempted           |
+| failed_files          | JSON array of selected repository paths not uploaded                     |
 | dry_run_count         | Number of files previewed, else 0                                        |
 
 <!-- markdownlint-enable MD013 -->
@@ -235,9 +244,10 @@ such as `exists_identical`, `exists_different`, `run_stopped`,
 `transfer_failed`, `rejected` and `remote_state_unknown`. The action writes
 the results file on every exit path and omits inline `results` if all action
 outputs would exceed GitHub's UTF-16 output budget. Outputs count files, with
-the selected count equal to published, already-present, failed and
-not-attempted files; for a dry run, `dry_run_count` equals `selected_count`
-instead.
+the selected count equal to published, already-present, and not-uploaded
+files; `not_attempted_count` is the subset of not-uploaded files not
+reached after a run-level failure. For a dry run, `dry_run_count` equals
+`selected_count` instead.
 
 The action attempts every selected file and fails the step if any item
 fails. The outcome is `partial` when successful files coexist with failed
