@@ -17,6 +17,7 @@ from publish_rest import (  # noqa: E402  # pyright: ignore[reportImplicitRelati
     Config,
     ItemResult,
     PublishError,
+    RemoteStateUnknown,
     RestClient,
     SelectedFile,
 )
@@ -93,11 +94,16 @@ class Publisher:
                         try:
                             self.results.append(self.client.publish_file(item))
                         except (PublishError, OSError) as exc:
+                            reason = (
+                                "remote_state_unknown"
+                                if isinstance(exc, RemoteStateUnknown)
+                                else "transfer_failed"
+                            )
                             self.results.append(
                                 ItemResult(
                                     item.relative,
                                     "failed",
-                                    reason="upload_failed",
+                                    reason=reason,
                                     detail=str(exc),
                                 )
                             )

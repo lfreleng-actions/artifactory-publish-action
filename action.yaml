@@ -4,7 +4,7 @@
 
 # artifactory-publish-action
 name: '🐸 Artifactory Publishing'
-description: 'Uploads a Maven repository tree (m2repo) to JFrog Artifactory'
+description: 'Publishes Maven or generic files to Artifactory via REST API'
 # Artifactory has no Nexus-style staging (close/rules/drop): upload
 # straight to the target repository; promotion, if wanted, is a copy
 
@@ -18,7 +18,7 @@ inputs:
     description: 'Target repository key (e.g. libs-release-local)'
     required: true
   files_path:
-    description: 'Directory holding the Maven layout to upload (m2repo)'
+    description: 'Directory holding the repository files to upload'
     required: true
   # Optional
   access_token:
@@ -30,12 +30,45 @@ inputs:
     required: false
     default: ''
   dry_run:
-    # Only true or false (any case); anything else fails before upload
     description: 'List what would upload, without any network requests'
     required: false
     default: 'false'
+  repository_format:
+    description: 'Repository format: maven or generic'
+    required: false
+    default: 'maven'
+  file_pattern:
+    description: 'Filename glob that selected files must match'
+    required: false
+    default: '*'
+  if_exists:
+    description: 'Policy for existing paths: fail, skip_identical or overwrite'
+    required: false
+    default: 'skip_identical'
+  summary:
+    description: 'Write a summary to the GitHub Actions step summary'
+    required: false
+    default: 'true'
 
 outputs:
+  outcome:
+    description: 'Overall publication outcome'
+    value: "${{ steps.publish.outputs.outcome }}"
+  selected_count:
+    description: 'Number of selected files'
+    value: "${{ steps.publish.outputs.selected_count }}"
+  already_present_count:
+    description: 'Number of identical files already present'
+    value: "${{ steps.publish.outputs.already_present_count }}"
+  not_attempted_count:
+    description: 'Number of files not attempted after a run-level failure'
+    value: "${{ steps.publish.outputs.not_attempted_count }}"
+  results_path:
+    description: 'Path to the JSON results file'
+    value: "${{ steps.publish.outputs.results_path }}"
+  results:
+    description: 'JSON results on one line when they fit the output limit'
+    value: "${{ steps.publish.outputs.results }}"
   publication_count:
     description: 'Number of files uploaded'
     value: "${{ steps.publish.outputs.publication_count }}"
@@ -49,65 +82,33 @@ outputs:
     description: 'JSON array of repository paths uploaded (live run)'
     value: "${{ steps.publish.outputs.published_files }}"
   failed_files:
-    description: 'JSON array of repository paths not uploaded (live run)'
+    description: 'JSON array of failed repository paths (live run)'
     value: "${{ steps.publish.outputs.failed_files }}"
 
 runs:
   using: 'composite'
   steps:
-    - name: 'Validate inputs'
-      id: validate
-      shell: bash
-      env:
-        ARTIFACTORY_URL: "${{ inputs.artifactory_url }}"
-        ACCESS_TOKEN: "${{ inputs.access_token }}"
-        REPOSITORY_NAME: "${{ inputs.repository_name }}"
-        FILES_PATH: "${{ inputs.files_path }}"
-        UPLOAD_PATH: "${{ inputs.upload_path }}"
-        DRY_RUN: "${{ inputs.dry_run }}"
-      run: |
-        # Validate inputs
-        "$GITHUB_ACTION_PATH/scripts/publish.sh" validate
-
-    - name: 'Setup JFrog CLI'
-      if: steps.validate.outputs.dry_run == 'false'
+    - name: 'Setup Python'
+      id: setup-python
       # yamllint disable-line rule:line-length
-      uses: jfrog/setup-jfrog-cli@49e6499259d3300095fb184a0f6c137d1d56693b  # v5.3.6
-      # Installs the CLI only: publish.sh configures its own private
-      # server entry, so no credentials here and no default changes
-      # It reads JF_URL, JF_USER, JF_PASSWORD, JF_ACCESS_TOKEN and any
-      # JF_ENV_* from the job: blank the first four, so it neither adds
-      # a server nor fails on the caller's credentials, and point its
-      # CLI home at a throwaway directory, where JF_ENV_* imports land
-      env:
-        JF_URL: ''
-        JF_USER: ''
-        JF_PASSWORD: ''
-        JF_ACCESS_TOKEN: ''
-        JFROG_CLI_HOME_DIR: "${{ runner.temp }}/jf-setup-home"
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
       with:
-        version: '2.133.0'
-        # Its post step otherwise runs 'jf c rm' on every server ID in
-        # JFROG_CLI_SERVER_IDS, including ones the caller configured;
-        # with an ID nothing uses, it removes nothing and exits 0
-        custom-server-id: 'artifactory-publish-action'
-        # ponytail: plain upload, no build-info; these post steps need
-        # platform permissions a project-scoped token lacks
-        disable-auto-build-publish: 'true'
-        disable-auto-evidence-collection: 'true'
-        # The upload writes no JFrog command summary to the caller's job
-        disable-job-summary: 'true'
+        python-version: '3.12'
+        update-environment: false
 
     - name: 'Publish to Artifactory'
       id: publish
       shell: bash
       env:
-        ARTIFACTORY_URL: "${{ inputs.artifactory_url }}"
-        ACCESS_TOKEN: "${{ inputs.access_token }}"
-        REPOSITORY_NAME: "${{ inputs.repository_name }}"
-        FILES_PATH: "${{ inputs.files_path }}"
-        UPLOAD_PATH: "${{ inputs.upload_path }}"
-        DRY_RUN: "${{ inputs.dry_run }}"
-      run: |
-        # Publish to Artifactory
-        "$GITHUB_ACTION_PATH/scripts/publish.sh" publish
+        PYTHON: "${{ steps.setup-python.outputs.python-path }}"
+        INPUT_ARTIFACTORY_URL: "${{ inputs.artifactory_url }}"
+        INPUT_ACCESS_TOKEN: "${{ inputs.access_token }}"
+        INPUT_REPOSITORY_NAME: "${{ inputs.repository_name }}"
+        INPUT_FILES_PATH: "${{ inputs.files_path }}"
+        INPUT_UPLOAD_PATH: "${{ inputs.upload_path }}"
+        INPUT_DRY_RUN: "${{ inputs.dry_run }}"
+        INPUT_REPOSITORY_FORMAT: "${{ inputs.repository_format }}"
+        INPUT_FILE_PATTERN: "${{ inputs.file_pattern }}"
+        INPUT_IF_EXISTS: "${{ inputs.if_exists }}"
+        INPUT_SUMMARY: "${{ inputs.summary }}"
+      run: '"$PYTHON" -I "${GITHUB_ACTION_PATH}/scripts/publish.py"'
