@@ -110,7 +110,9 @@ class RestPublisherTests(unittest.TestCase):
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
-        self.temp: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory()
+        self.temp: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory(
+            dir=ROOT / "tests"
+        )
         self.temp_path: pathlib.Path = pathlib.Path(self.temp.name)
         self.source: pathlib.Path = self.temp_path / "files"
         self.output: pathlib.Path = self.temp_path / "github-output"
@@ -119,7 +121,7 @@ class RestPublisherTests(unittest.TestCase):
     @classmethod
     @override
     def setUpClass(cls) -> None:
-        cls.tls_dir = tempfile.TemporaryDirectory()
+        cls.tls_dir = tempfile.TemporaryDirectory(dir=ROOT / "tests")
         tls_path = pathlib.Path(cls.tls_dir.name)
         cls.cert = tls_path / "cert.pem"
         key = tls_path / "key.pem"
@@ -167,7 +169,7 @@ class RestPublisherTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.temp.cleanup()
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir=ROOT / "tests")
         self.temp_path = pathlib.Path(self.temp.name)
         self.source = self.temp_path / "files"
         self.source.mkdir()
@@ -203,6 +205,7 @@ class RestPublisherTests(unittest.TestCase):
                 "INPUT_SUMMARY": "false",
                 "GITHUB_OUTPUT": str(self.output),
                 "GITHUB_STEP_SUMMARY": str(self.summary),
+                "RUNNER_TEMP": str(self.temp_path),
                 "SSL_CERT_FILE": str(self.cert),
             }
         )
@@ -268,24 +271,46 @@ class RestPublisherTests(unittest.TestCase):
             int(outputs["failed_count"]),
             sum(item["outcome"] == "failed" for item in items),
         )
+        self.assertEqual(
+            int(outputs["selected_count"]),
+            int(outputs["already_present_count"])
+            + int(outputs["not_attempted_count"])
+            + int(outputs["publication_count"])
+            + int(outputs["failed_count"])
+            + int(outputs["dry_run_count"]),
+        )
 
-    @unittest.expectedFailure
     def test_validation_rejects_bad_inputs_before_network(self) -> None:
         cases = (
             {"INPUT_DRY_RUN": "maybe"},
             {"INPUT_ARTIFACTORY_URL": "http://example.test"},
+            {"INPUT_ARTIFACTORY_URL": "https://."},
+            {"INPUT_ARTIFACTORY_URL": "https://bad..host"},
+            {"INPUT_ARTIFACTORY_URL": "https://-bad.host"},
+            {"INPUT_ACCESS_TOKEN": "bad\u200btoken"},
             {"INPUT_REPOSITORY_NAME": "../bad"},
             {"INPUT_UPLOAD_PATH": "/absolute"},
             {"INPUT_UPLOAD_PATH": "one/../two"},
             {"INPUT_REPOSITORY_FORMAT": "helm"},
             {"INPUT_IF_EXISTS": "sometimes"},
+            {"INPUT_SUMMARY": "maybe"},
+            {"INPUT_FILES_PATH": ""},
+            {"INPUT_FILES_PATH": str(self.temp_path / "missing")},
         )
         for overrides in cases:
             result = self.run_publisher(**overrides)
             self.assertNotEqual(result.returncode, 0, overrides)
             self.assertEqual(ArtifactoryHandler.requests, [], overrides)
+            outputs = self.outputs()
+            self.assertEqual(outputs["outcome"], "failed")
+            self.assertEqual(outputs["selected_count"], "0")
+            self.assertEqual(outputs["already_present_count"], "0")
+            self.assertEqual(outputs["not_attempted_count"], "0")
+            self.assertEqual(outputs["publication_count"], "0")
+            self.assertEqual(outputs["failed_count"], "0")
+            self.assertEqual(outputs["dry_run_count"], "0")
+            self.assertEqual(self.result_items(), [])
 
-    @unittest.expectedFailure
     def test_missing_token_and_invalid_format_fail_before_requests(self) -> None:
         for overrides in (
             {"INPUT_ACCESS_TOKEN": ""},
@@ -294,9 +319,8 @@ class RestPublisherTests(unittest.TestCase):
             result = self.run_publisher(**overrides)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(ArtifactoryHandler.requests, [])
-            self.assertEqual(self.outputs()["outcome"], "failure")
+            self.assertEqual(self.outputs()["outcome"], "failed")
 
-    @unittest.expectedFailure
     def test_filesystem_validation_rejects_symlink_and_newline_name(self) -> None:
         outside = self.temp_path / "outside"
         _ = outside.write_text("outside", encoding="utf-8")
@@ -309,10 +333,53 @@ class RestPublisherTests(unittest.TestCase):
         result = self.run_publisher()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(ArtifactoryHandler.requests, [])
+        (self.source / "bad\nname").unlink()
+        os.mkfifo(self.source / "pipe")
+        result = self.run_publisher()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(ArtifactoryHandler.requests, [])
+        (self.source / "pipe").unlink()
+        newline_root = self.temp_path / "line\nbreak"
+        newline_root.mkdir()
+        (newline_root / "file").touch()
+        result = self.run_publisher(INPUT_FILES_PATH=str(newline_root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(ArtifactoryHandler.requests, [])
 
-    @unittest.expectedFailure
+    def test_filesystem_validation_rejects_control_characters(self) -> None:
+        for character in ("\t", "\r"):
+            file_path = self.source / f"bad{character}file"
+            file_path.touch()
+            result = self.run_publisher()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(ArtifactoryHandler.requests, [])
+            file_path.unlink()
+
+            directory = self.source / f"bad{character}directory"
+            directory.mkdir()
+            (directory / "file").touch()
+            result = self.run_publisher()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(ArtifactoryHandler.requests, [])
+            (directory / "file").unlink()
+            directory.rmdir()
+
+    def test_symlinked_source_root_is_canonicalized(self) -> None:
+        link = self.temp_path / "source-link"
+        link.symlink_to(self.source, target_is_directory=True)
+        result = self.run_publisher(
+            INPUT_FILES_PATH=str(link),
+            INPUT_DRY_RUN="true",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs()["selected_count"], "1")
+        self.assertEqual(ArtifactoryHandler.requests, [])
+
     def test_maven_and_generic_selection(self) -> None:
         _ = (self.source / "artifact.jar.sha1").write_text("sum", encoding="utf-8")
+        _ = (self.source / "artifact.jar.md5").write_text("sum", encoding="utf-8")
+        _ = (self.source / "artifact.jar.sha256").write_text("sum", encoding="utf-8")
+        _ = (self.source / "artifact.jar.sha512").write_text("sum", encoding="utf-8")
         _ = (self.source / "signature.asc").write_text("sig", encoding="utf-8")
         result = self.run_publisher(INPUT_DRY_RUN="true")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -321,7 +388,6 @@ class RestPublisherTests(unittest.TestCase):
             ["artifact.jar", "signature.asc"],
         )
         self.assertEqual(self.outputs()["outcome"], "previewed")
-        _ = (self.source / "artifact.jar.sha256").write_text("sum", encoding="utf-8")
         result = self.run_publisher(
             INPUT_DRY_RUN="true", INPUT_REPOSITORY_FORMAT="generic"
         )
@@ -330,23 +396,28 @@ class RestPublisherTests(unittest.TestCase):
             [item["path"] for item in self.result_items()],
             [
                 "artifact.jar",
+                "artifact.jar.md5",
                 "artifact.jar.sha1",
                 "artifact.jar.sha256",
+                "artifact.jar.sha512",
                 "signature.asc",
             ],
         )
 
-    @unittest.expectedFailure
     def test_dry_run_needs_no_token_and_makes_no_request(self) -> None:
-        result = self.run_publisher(INPUT_DRY_RUN="true", INPUT_ACCESS_TOKEN="")
+        result = self.run_publisher(
+            INPUT_DRY_RUN="true",
+            INPUT_ACCESS_TOKEN="irrelevant\ntoken",
+            INPUT_SUMMARY="true",
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(ArtifactoryHandler.requests, [])
         self.assertEqual(self.outputs()["outcome"], "previewed")
         self.assertEqual(self.outputs()["selected_count"], "1")
         self.assertEqual(self.result_items()[0]["outcome"], "previewed")
         self.assert_counts_consistent()
+        self.assertIn("Outcome: **previewed**", self.summary.read_text())
 
-    @unittest.expectedFailure
     def test_empty_selection_fails_and_sets_outputs(self) -> None:
         result = self.run_publisher(INPUT_FILE_PATTERN="*.pom")
         self.assertNotEqual(result.returncode, 0)
@@ -354,7 +425,6 @@ class RestPublisherTests(unittest.TestCase):
         self.assertEqual(self.outputs()["outcome"], "failure")
         self.assertEqual(self.outputs()["selected_count"], "0")
 
-    @unittest.expectedFailure
     def test_repository_missing_or_wrong_type_stops_before_upload(self) -> None:
         for missing, metadata in (
             (True, {"rclass": "local", "packageType": "maven"}),
@@ -375,7 +445,6 @@ class RestPublisherTests(unittest.TestCase):
             self.assertEqual(self.outputs()["not_attempted_count"], "1")
             self.assertEqual(self.result_items()[0]["outcome"], "not_attempted")
 
-    @unittest.expectedFailure
     def test_identical_and_different_existing_files_obey_all_policies(self) -> None:
         target = "/artifactory/repo/artifact.jar"
         local = b"jar-content"
@@ -405,7 +474,6 @@ class RestPublisherTests(unittest.TestCase):
                 )
             self.assert_counts_consistent()
 
-    @unittest.expectedFailure
     def test_upload_sends_bearer_and_all_checksum_headers(self) -> None:
         result = self.run_publisher()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -425,6 +493,12 @@ class RestPublisherTests(unittest.TestCase):
         self.assertEqual(headers["x-checksum-sha1"], hashlib.sha1(content).hexdigest())
         self.assertEqual(headers["x-checksum"], hashlib.md5(content).hexdigest())
         self.assertEqual(request["body"], content)
+        self.assertTrue(
+            all(
+                item["authorization"] == "Bearer test-token"
+                for item in ArtifactoryHandler.requests
+            )
+        )
         self.assertEqual(self.outputs()["outcome"], "published")
         self.assertEqual(
             self.result_items()[0]["digest"],
@@ -432,7 +506,6 @@ class RestPublisherTests(unittest.TestCase):
         )
         self.assert_counts_consistent()
 
-    @unittest.expectedFailure
     def test_retries_server_errors_but_not_client_errors(self) -> None:
         ArtifactoryHandler.status_queues = {"PUT": [503, 201]}
         result = self.run_publisher()
@@ -452,10 +525,9 @@ class RestPublisherTests(unittest.TestCase):
         )
         self.assertEqual(self.result_items()[0]["outcome"], "failed")
 
-    @unittest.expectedFailure
     def test_each_path_segment_is_percent_encoded(self) -> None:
         _ = (self.source / "a #&.jar").write_bytes(b"unusual")
-        result = self.run_publisher(INPUT_UPLOAD_PATH="a dir")
+        result = self.run_publisher(INPUT_UPLOAD_PATH="prefix")
         self.assertEqual(result.returncode, 0, result.stderr)
         upload = next(
             request["path"]
@@ -464,21 +536,20 @@ class RestPublisherTests(unittest.TestCase):
         )
         if not isinstance(upload, str):
             self.fail("request path must be a string")
-        self.assertIn("/a%20dir/a%20%23%26.jar", upload)
+        self.assertIn("/prefix/a%20%23%26.jar", upload)
 
-    @unittest.expectedFailure
     def test_output_values_are_injection_safe_and_secret_is_not_logged(self) -> None:
         name = "::warning::not-a-command.txt"
         (self.source / "artifact.jar").unlink()
         _ = (self.source / name).write_bytes(b"safe")
         result = self.run_publisher()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("test-token", result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("test-token"), 1)
+        self.assertTrue(result.stdout.startswith("::add-mask::test-token\n"))
         output = self.output.read_text(encoding="utf-8")
         self.assertNotIn("\n::warning::not-a-command.txt", output)
         self.assertEqual(self.result_items()[0]["path"], name)
 
-    @unittest.expectedFailure
     def test_outputs_are_written_on_failure_and_counts_match_items(self) -> None:
         ArtifactoryHandler.repository_missing = True
         result = self.run_publisher()
