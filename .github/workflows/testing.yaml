@@ -84,7 +84,7 @@ jobs:
 
       - name: "Running local action: dry run"
         id: dry-run
-        uses: ./
+        uses: $/
         with:
           artifactory_url: "https://example.jfrog.io"
           repository_name: "libs-release-local"
@@ -111,7 +111,7 @@ jobs:
 
       - name: "Running local action: live run without token [Failure]"
         id: failure
-        uses: ./
+        uses: $/
         continue-on-error: true
         with:
           artifactory_url: "https://example.jfrog.io"
@@ -137,7 +137,7 @@ jobs:
 
       - name: "Running local action: caller JF_* credentials [Failure]"
         id: caller-env
-        uses: ./
+        uses: $/
         continue-on-error: true
         env:
           JF_URL: "https://caller.example.invalid"
@@ -157,7 +157,7 @@ jobs:
           NOT_ATTEMPTED: ${{ steps.caller-env.outputs.not_attempted_count }}
         run: |
           # The repository check fails before uploads; caller state survives
-          if [ "$OUTCOME" != "failure" ] || [ "$NOT_ATTEMPTED" != "2" ]; then
+          if [ "$OUTCOME" != "failed" ] || [ "$NOT_ATTEMPTED" != "2" ]; then
             echo "Error: expected 2 not-attempted files after failure ❌"
             exit 1
           fi
@@ -236,7 +236,7 @@ jobs:
 
       - name: "Running local action: live upload"
         id: live
-        uses: ./
+        uses: $/
         with:
           artifactory_url: ${{ vars.ARTIFACTORY_URL }}
           access_token: ${{ secrets.ARTIFACTORY_ACCESS_TOKEN }}
@@ -245,7 +245,7 @@ jobs:
 
       - name: "Running local action: identical re-run"
         id: repeat
-        uses: ./
+        uses: $/
         with:
           artifactory_url: ${{ vars.ARTIFACTORY_URL }}
           access_token: ${{ secrets.ARTIFACTORY_ACCESS_TOKEN }}

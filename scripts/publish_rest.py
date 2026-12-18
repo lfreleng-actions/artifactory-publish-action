@@ -150,17 +150,11 @@ class RestClient:
                     )
                 connection.send(chunk)
 
-    def request(
+    def _request_headers(
         self,
-        method: str,
-        endpoint: str,
-        body_path: Path | None = None,
-        checksums: dict[str, str] | None = None,
-        reconcile_upload: tuple[str, str] | None = None,
-    ) -> Response:
-        """Send an authenticated API request, retrying connection and 5xx errors."""
-        target = self._request_target(endpoint)
-        started_at = time.monotonic()
+        body_path: Path | None,
+        checksums: dict[str, str] | None,
+    ) -> dict[str, str]:
         headers = {
             "Authorization": f"Bearer {self.config.token}",
             "Accept": "application/json",
@@ -173,80 +167,130 @@ class RestClient:
                 headers["X-Checksum-Sha256"] = checksums["sha256"]
                 headers["X-Checksum-Sha1"] = checksums["sha1"]
                 headers["X-Checksum"] = checksums["md5"]
+        return headers
 
+    def _request_once(
+        self,
+        method: str,
+        target: str,
+        headers: dict[str, str],
+        body_path: Path | None,
+        reconcile_upload: tuple[str, str] | None,
+        started_at: float,
+    ) -> Response:
+        remaining = REQUEST_DEADLINE_SECONDS - (time.monotonic() - started_at)
+        if remaining <= 0:
+            raise RequestFailure("request deadline exceeded")
+        connection = http.client.HTTPSConnection(
+            self.config.host,
+            self.config.port,
+            context=ssl.create_default_context(),
+            timeout=min(SOCKET_TIMEOUT_SECONDS, remaining),
+        )
+        active_socket: list[socket.socket | None] = [None]
+
+        def abort_request(
+            active_connection: http.client.HTTPSConnection,
+            request_sockets: list[socket.socket | None],
+        ) -> None:
+            request_socket = request_sockets[0]
+            if request_socket is not None:
+                try:
+                    request_socket.shutdown(socket.SHUT_RDWR)
+                except OSError as exc:
+                    logging.getLogger(__name__).debug(
+                        "could not interrupt request socket at deadline: %s", exc
+                    )
+            active_connection.close()
+
+        deadline_timer = threading.Timer(
+            remaining, abort_request, args=(connection, active_socket)
+        )
+        deadline_timer.daemon = True
+        deadline_timer.start()
+        try:
+            connection.putrequest(method, target, skip_accept_encoding=True)
+            for key, value in headers.items():
+                connection.putheader(key, value)
+            connection.endheaders()
+            active_socket[0] = connection.sock
+            response: http.client.HTTPResponse | None = None
+            if body_path is not None:
+                try:
+                    self._send_body(connection, body_path, started_at)
+                except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+                    try:
+                        response = connection.getresponse()
+                    except (
+                        OSError,
+                        http.client.HTTPException,
+                        ssl.SSLError,
+                    ) as response_error:
+                        raise exc from response_error
+                    if 400 <= response.status < 500:
+                        return Response(status=response.status, body=b"")
+            if response is None:
+                response = connection.getresponse()
+            if reconcile_upload is not None and response.status >= 500:
+                stored = self._upload_is_stored(*reconcile_upload)
+                if stored is True:
+                    return Response(status=201, body=b"")
+                if stored is None:
+                    raise RemoteStateUnknown(
+                        "remote state unknown after upload failure"
+                    )
+            if 400 <= response.status < 500:
+                return Response(status=response.status, body=b"")
+            result_body = bytearray()
+            while chunk := response.read(CHUNK_SIZE):
+                result_body.extend(chunk)
+            if time.monotonic() - started_at >= REQUEST_DEADLINE_SECONDS:
+                raise TimeoutError("request deadline exceeded")
+            return Response(status=response.status, body=bytes(result_body))
+        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            if reconcile_upload is not None:
+                deadline_timer.cancel()
+                connection.close()
+                stored = self._upload_is_stored(*reconcile_upload)
+                if stored is True:
+                    return Response(status=201, body=b"")
+                if stored is None:
+                    raise RemoteStateUnknown(
+                        "remote state unknown after upload failure"
+                    ) from exc
+            raise
+        finally:
+            deadline_timer.cancel()
+            connection.close()
+
+    def request(
+        self,
+        method: str,
+        endpoint: str,
+        body_path: Path | None = None,
+        checksums: dict[str, str] | None = None,
+        reconcile_upload: tuple[str, str] | None = None,
+    ) -> Response:
+        """Send an authenticated API request, retrying connection and 5xx errors."""
+        target = self._request_target(endpoint)
+        started_at = time.monotonic()
+        headers = self._request_headers(body_path, checksums)
         last_error: str | None = None
         for attempt in range(RETRY_ATTEMPTS):
-            remaining = REQUEST_DEADLINE_SECONDS - (time.monotonic() - started_at)
-            if remaining <= 0:
-                raise RequestFailure("request deadline exceeded")
-            connection = http.client.HTTPSConnection(
-                self.config.host,
-                self.config.port,
-                context=ssl.create_default_context(),
-                timeout=min(SOCKET_TIMEOUT_SECONDS, remaining),
-            )
-            active_socket: list[socket.socket | None] = [None]
-
-            def abort_request(
-                active_connection: http.client.HTTPSConnection,
-                request_sockets: list[socket.socket | None],
-            ) -> None:
-                request_socket = request_sockets[0]
-                if request_socket is not None:
-                    try:
-                        request_socket.shutdown(socket.SHUT_RDWR)
-                    except OSError as exc:
-                        logging.getLogger(__name__).debug(
-                            "could not interrupt request socket at deadline: %s", exc
-                        )
-                active_connection.close()
-
-            deadline_timer = threading.Timer(
-                remaining, abort_request, args=(connection, active_socket)
-            )
-            deadline_timer.daemon = True
-            deadline_timer.start()
             try:
-                connection.putrequest(method, target, skip_accept_encoding=True)
-                for key, value in headers.items():
-                    connection.putheader(key, value)
-                connection.endheaders()
-                active_socket[0] = connection.sock
-                if body_path is not None:
-                    self._send_body(connection, body_path, started_at)
-                response = connection.getresponse()
-                if reconcile_upload is not None and response.status >= 500:
-                    stored = self._upload_is_stored(*reconcile_upload)
-                    if stored is True:
-                        return Response(status=201, body=b"")
-                    if stored is None:
-                        raise RemoteStateUnknown(
-                            "remote state unknown after upload failure"
-                        )
-                result_body = bytearray()
-                while chunk := response.read(CHUNK_SIZE):
-                    result_body.extend(chunk)
-                if time.monotonic() - started_at >= REQUEST_DEADLINE_SECONDS:
-                    raise TimeoutError("request deadline exceeded")
-                result = Response(status=response.status, body=bytes(result_body))
+                result = self._request_once(
+                    method,
+                    target,
+                    headers,
+                    body_path,
+                    reconcile_upload,
+                    started_at,
+                )
                 if result.status < 500:
                     return result
                 last_error = f"Artifactory returned HTTP {result.status}"
             except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
                 last_error = f"connection failed: {exc}"
-                if reconcile_upload is not None:
-                    deadline_timer.cancel()
-                    connection.close()
-                    stored = self._upload_is_stored(*reconcile_upload)
-                    if stored is True:
-                        return Response(status=201, body=b"")
-                    if stored is None:
-                        raise RemoteStateUnknown(
-                            "remote state unknown after upload failure"
-                        ) from exc
-            finally:
-                deadline_timer.cancel()
-                connection.close()
 
             if attempt < RETRY_ATTEMPTS - 1 and attempt < len(RETRY_DELAYS):
                 time.sleep(RETRY_DELAYS[attempt])

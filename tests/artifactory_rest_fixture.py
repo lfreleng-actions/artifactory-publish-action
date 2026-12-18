@@ -8,11 +8,13 @@ import hashlib
 import http.server
 import json
 import pathlib
+import socket
 import ssl
 import subprocess
 import tempfile
 import threading
-from typing import ClassVar, final, override
+import time
+from typing import ClassVar, cast, final, override
 from urllib.parse import urlsplit
 
 
@@ -28,6 +30,10 @@ class ArtifactoryHandler(http.server.BaseHTTPRequestHandler):
     }
     repository_missing: ClassVar[bool] = False
     status_queues: ClassVar[dict[str, list[int]]] = {}
+    omit_sha256: ClassVar[bool] = False
+    drop_put_response: ClassVar[bool] = False
+    response_delay: ClassVar[float] = 0
+    response_trickle_delay: ClassVar[float] = 0
 
     def _record(self, body: bytes = b"") -> None:
         self.requests.append(
@@ -41,14 +47,25 @@ class ArtifactoryHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def _send(self, status: int, value: object = None) -> None:
+        if self.response_delay:
+            time.sleep(self.response_delay)
         body = b"" if value is None else json.dumps(value).encode()
-        self.send_response(status)
-        if body:
-            self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if body:
-            _ = self.wfile.write(body)
+        try:
+            self.send_response(status)
+            if body:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                if self.response_trickle_delay:
+                    for byte in body:
+                        _ = self.wfile.write(bytes((byte,)))
+                        self.wfile.flush()
+                        time.sleep(self.response_trickle_delay)
+                else:
+                    _ = self.wfile.write(body)
+        except OSError:
+            return
 
     def do_GET(self) -> None:
         self._record()
@@ -67,13 +84,12 @@ class ArtifactoryHandler(http.server.BaseHTTPRequestHandler):
             if content is None:
                 self._send(404, {"errors": []})
             else:
+                checksums: dict[str, str] = {}
+                if not self.omit_sha256:
+                    checksums["sha256"] = hashlib.sha256(content).hexdigest()
                 self._send(
                     200,
-                    {
-                        "checksums": {
-                            "sha256": hashlib.sha256(content).hexdigest(),
-                        }
-                    },
+                    {"checksums": checksums},
                 )
             return
         self._send(404, {"errors": []})
@@ -86,6 +102,12 @@ class ArtifactoryHandler(http.server.BaseHTTPRequestHandler):
         status = queue.pop(0) if queue else 201
         if status in (200, 201):
             self.stored[urlsplit(self.path).path] = body
+        if self.drop_put_response:
+            self.close_connection = True
+            connection = cast(socket.socket, self.connection)
+            connection.shutdown(socket.SHUT_RDWR)
+            connection.close()
+            return
         self._send(status, {"ok": True} if status < 400 else {"errors": []})
 
     @override

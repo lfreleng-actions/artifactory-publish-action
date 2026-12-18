@@ -203,39 +203,48 @@ Before a live upload, the action checks that the target repository
 exists, is not remote and has the requested repository format.
 The action retries connection and server errors up to four attempts,
 waiting 2, 4 and 8 seconds between retries, but does not retry client errors.
+Socket operations time out after 30 seconds, and each HTTP request has a
+300-second deadline covering upload streaming and response reads.
 
 ## Outputs
 
 <!-- markdownlint-disable MD013 -->
 
-| Name                  | Description                                                   |
-| --------------------- | ------------------------------------------------------------- |
-| outcome               | `published`, `already_present`, `previewed` or `failure`      |
-| selected_count        | Number of selected files                                      |
-| already_present_count | Number of identical files skipped                             |
-| not_attempted_count   | Files not attempted after a run-level failure                 |
-| results_path          | Path to a JSON array with one result object per selected file |
-| results               | The same one-line JSON when it fits the output size limit     |
-| publication_count     | Number of files uploaded                                      |
-| published_files       | JSON array of uploaded repository paths                       |
-| failed_count          | Number of selected files that failed                          |
-| failed_files          | JSON array of repository paths for failed files               |
-| dry_run_count         | Number of files previewed, else 0                             |
+| Name                  | Description                                                              |
+| --------------------- | ------------------------------------------------------------------------ |
+| outcome               | `published`, `already_present`, `previewed`, `partial` or `failed`       |
+| selected_count        | Number of selected files                                                 |
+| already_present_count | Number of identical files skipped                                        |
+| not_attempted_count   | Files not attempted after a run-level failure                            |
+| results_path          | Path to a JSON array with one result object per selected file            |
+| results               | The same one-line JSON when it fits the combined output limit            |
+| publication_count     | Number of files uploaded                                                 |
+| published_files       | JSON array of uploaded repository paths                                  |
+| failed_count          | Number of selected files that failed                                     |
+| failed_files          | JSON array of repository paths for failed files                          |
+| dry_run_count         | Number of files previewed, else 0                                        |
 
 <!-- markdownlint-enable MD013 -->
 
-Each results object contains the source-relative `path` and its
-`outcome` (`previewed`, `published`, `already_present`, `failed` or
-`not_attempted`). Published items also contain a `sha256:<hex>` digest;
-failed items may include a `reason` and message. The action writes the
-results file on every exit path. Outputs count files, with the selected count
-equal to published, already-present, failed and not-attempted files;
-for a dry run, `dry_run_count` equals `selected_count` instead.
+Each results object contains `id`, source-relative `source`, repository
+`destination`, `outcome`, and nullable `digest`, `reason`, and `detail`
+fields. Item outcomes are `previewed`, `published`, `already_present`,
+`failed` or `not_attempted`; published items carry a `sha256:<hex>` digest.
+HTTP status and transport details appear in `detail`; `reason` uses codes
+such as `exists_identical`, `exists_different`, `run_stopped`,
+`transfer_failed`, `rejected` and `remote_state_unknown`. The action writes
+the results file on every exit path and omits inline `results` if all action
+outputs would exceed GitHub's UTF-16 output budget. Outputs count files, with
+the selected count equal to published, already-present, failed and
+not-attempted files; for a dry run, `dry_run_count` equals `selected_count`
+instead.
 
 The action attempts every selected file and fails the step if any item
-fails. A run-level failure before uploads marks the selection
-`not_attempted`. An empty selection fails. An identical re-run succeeds
-with outcome `already_present` and does not upload those files.
+fails. The outcome is `partial` when successful files coexist with failed
+or not-attempted files, and `failed` when the run has no published or
+already-present files. A run-level failure before uploads marks the
+selection `not_attempted`. An empty selection fails. An identical re-run
+succeeds with outcome `already_present` and does not upload those files.
 
 ## Compared with nexus-publish-action
 
