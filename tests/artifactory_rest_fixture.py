@@ -123,43 +123,52 @@ class ArtifactoryHandler(http.server.BaseHTTPRequestHandler):
         """Keep unittest output quiet."""
 
 
+def make_server_tls(
+    directory: pathlib.Path, subject_alt_name: str
+) -> tuple[ssl.SSLContext, pathlib.Path]:
+    """Create a test server context and its self-signed trust certificate."""
+    cert = directory / "cert.pem"
+    key = directory / "key.pem"
+    _ = subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            f"/CN={subject_alt_name.partition(':')[2]}",
+            "-addext",
+            f"subjectAltName={subject_alt_name}",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    return context, cert
+
+
 @final
 class ArtifactoryFixture:
     """Manage a trusted loopback TLS server for a test class."""
 
     def __init__(self, temporary_root: pathlib.Path) -> None:
         self.tls_dir = tempfile.TemporaryDirectory(dir=temporary_root)
-        tls_path = pathlib.Path(self.tls_dir.name)
-        self.cert = tls_path / "cert.pem"
-        key = tls_path / "key.pem"
-        _ = subprocess.run(
-            [
-                "openssl",
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "1",
-                "-subj",
-                "/CN=127.0.0.1",
-                "-addext",
-                "subjectAltName=IP:127.0.0.1",
-                "-keyout",
-                str(key),
-                "-out",
-                str(self.cert),
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        context, self.cert = make_server_tls(
+            pathlib.Path(self.tls_dir.name), "IP:127.0.0.1"
         )
         self.server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), ArtifactoryHandler
         )
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(self.cert, key)
         self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.url = f"https://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever)
@@ -222,15 +231,22 @@ class ConnectProxyServer(socketserver.ThreadingTCPServer):
 
 
 class ConnectProxyFixture:
-    """Manage a loopback HTTP CONNECT proxy for integration tests."""
+    """Manage a loopback HTTP or HTTPS CONNECT proxy for integration tests."""
 
-    def __init__(self, target: tuple[str, int]) -> None:
+    def __init__(
+        self, target: tuple[str, int], tls_context: ssl.SSLContext | None = None
+    ) -> None:
         self.server: ConnectProxyServer = ConnectProxyServer(("127.0.0.1", 0), target)
+        if tls_context is not None:
+            self.server.socket = tls_context.wrap_socket(
+                self.server.socket, server_side=True
+            )
         self.thread: threading.Thread = threading.Thread(
             target=self.server.serve_forever
         )
         self.thread.start()
-        self.url: str = f"http://127.0.0.1:{self.server.server_address[1]}"
+        scheme = "https" if tls_context is not None else "http"
+        self.url: str = f"{scheme}://127.0.0.1:{self.server.server_address[1]}"
 
     def close(self) -> None:
         self.server.shutdown()
