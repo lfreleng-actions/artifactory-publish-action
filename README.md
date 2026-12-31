@@ -10,9 +10,10 @@
 [![Linux Foundation](https://img.shields.io/badge/Linux-Foundation-blue)](https://linuxfoundation.org/) [![Source Code](https://img.shields.io/badge/GitHub-100000?logo=github&logoColor=white&color=blue)](https://github.com/lfreleng-actions/artifactory-publish-action) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 <!-- prettier-ignore-end -->
 
-Uploads a Maven repository tree (the `m2repo` a
-`mvn deploy -DaltDeploymentRepository=...::file:...` writes) to a JFrog
-Artifactory repository, using the JFrog CLI.
+Publishes files to a JFrog Artifactory repository through its REST API.
+The default `maven` format uploads a Maven tree such as the `m2repo` a
+`mvn deploy -DaltDeploymentRepository=...::file:...` writes; `generic`
+uploads an unfiltered directory tree.
 
 ## artifactory-publish-action
 
@@ -56,7 +57,8 @@ steps:
 A signed tag triggers the build; `mvn deploy` writes to a local
 directory, then the action uploads that tree. Uploads go file by file:
 a failed step can leave a partial version behind; `failed_files` lists
-what is missing. Remove the partial version before re-running.
+the files that failed. Re-running with the default policy skips
+identical files and publishes missing ones.
 
 The action does not check tag signatures, and `tags: ['v*']` matches by
 name, so any push of a `v*` tag runs this job. Enforce signing
@@ -147,31 +149,46 @@ on pull requests.
 
 <!-- markdownlint-enable MD013 MD046 -->
 
-## Token permissions
+## Existing files and token permissions
 
-The access token needs Deploy on the target repository. Uploading to
-a path that already exists, such as re-running a release, also needs
-Delete, which Artifactory treats as overwrite; without it the upload
-fails with 403. In a JFrog project, the Developer role grants Deploy
-but not Delete.
+The access token needs Deploy on the target repository. By default,
+`if_exists: skip_identical` compares remote and local SHA-256 checksums:
+the action leaves identical files untouched, so a re-run succeeds with Deploy
+permission alone. `if_exists: overwrite` uploads over existing files
+and needs Delete permission. In a JFrog project, the
+Developer role grants Deploy but not Delete.
+
+`if_exists: fail` fails for any existing path. `skip_identical` skips an
+identical file but fails if its contents differ; `overwrite` uploads
+files regardless of whether their contents match.
+
+Maven uploads `maven-metadata.xml`. On a snapshot repository, a later
+deploy changes its contents, so the default policy
+fails that file with `exists_different`; set `if_exists: overwrite` for
+that workflow.
 
 ## Inputs
 
 <!-- markdownlint-disable MD013 -->
 
-| Name            | Required | Default | Description                                               |
-| --------------- | -------- | ------- | --------------------------------------------------------- |
-| artifactory_url | True     |         | JFrog platform URL, must use `https://`                   |
-| repository_name | True     |         | Target repository key, e.g. `libs-release-local`          |
-| files_path      | True     |         | Directory holding the Maven layout to upload              |
-| access_token    | False    |         | Access token; required unless `dry_run` is `true`         |
-| upload_path     | False    | `''`    | Path prefix within the repository                         |
-| dry_run         | False    | `false` | List what would upload, with no network requests          |
+| Name              | Required | Default          | Description                                      |
+| ----------------- | -------- | ---------------- | ------------------------------------------------ |
+| artifactory_url   | True     |                  | JFrog platform URL, must use `https://`          |
+| repository_name   | True     |                  | Target repository key, e.g. `libs-release-local` |
+| files_path        | True     |                  | Directory holding files to upload                |
+| access_token      | False    |                  | Token; required unless `dry_run` is `true`       |
+| upload_path       | False    | `''`             | Path prefix within the repository                |
+| dry_run           | False    | `false`          | Preview without network requests                 |
+| repository_format | False    | `maven`          | `maven` or `generic`                             |
+| file_pattern      | False    | `*`              | Filename glob required for selection             |
+| if_exists         | False    | `skip_identical` | `fail`, `skip_identical` or `overwrite`          |
+| summary           | False    | `true`           | Write a GitHub Actions step summary              |
 
 <!-- markdownlint-enable MD013 -->
 
-Checksum files (`*.md5`, `*.sha1`, `*.sha256`, `*.sha512`) never
-upload: Artifactory computes its own. Signatures (`*.asc`) do upload.
+Under `maven`, checksum files (`*.md5`, `*.sha1`, `*.sha256`,
+`*.sha512`) never upload; Artifactory computes its own. Signatures
+(`*.asc`) do upload. `generic` does not exclude checksum files.
 
 `files_path` is a literal path: `~`, a leading `-`, spaces and glob
 characters carry no special meaning. The tree must hold regular files
@@ -179,31 +196,46 @@ and directories, nothing else; the action rejects symlinks and other special
 files, and names containing a newline, before any upload, dry runs
 included. A symlink above `files_path` is fine.
 
+The action matches `file_pattern` against each filename and keeps each
+selected file's directory layout. A dry run performs no network request and
+does not need a token; each selected result has outcome `previewed`.
+Before a live upload, the action checks that the target repository
+exists, is not remote and has the requested repository format.
+The action retries connection and server errors up to four attempts,
+waiting 2, 4 and 8 seconds between retries, but does not retry client errors.
+
 ## Outputs
 
 <!-- markdownlint-disable MD013 -->
 
-| Name              | Description                                         |
-| ----------------- | --------------------------------------------------- |
-| publication_count | Number of files uploaded                            |
-| published_files   | JSON array of uploaded repository paths             |
-| failed_count      | Number of files that failed to upload               |
-| failed_files      | JSON array of files under `files_path` not uploaded |
-| dry_run_count     | Number of files a dry run would upload, else 0      |
+| Name                  | Description                                                   |
+| --------------------- | ------------------------------------------------------------- |
+| outcome               | `published`, `already_present`, `previewed` or `failure`      |
+| selected_count        | Number of selected files                                      |
+| already_present_count | Number of identical files skipped                             |
+| not_attempted_count   | Files not attempted after a run-level failure                 |
+| results_path          | Path to a JSON array with one result object per selected file |
+| results               | The same one-line JSON when it fits the output size limit     |
+| publication_count     | Number of files uploaded                                      |
+| published_files       | JSON array of uploaded repository paths                       |
+| failed_count          | Number of selected files that failed                          |
+| failed_files          | JSON array of repository paths for failed files               |
+| dry_run_count         | Number of files previewed, else 0                             |
 
 <!-- markdownlint-enable MD013 -->
 
-Any failed file, or an upload of nothing, fails the step.
+Each results object contains the source-relative `path` and its
+`outcome` (`previewed`, `published`, `already_present`, `failed` or
+`not_attempted`). Published items also contain a `sha256:<hex>` digest;
+failed items may include a `reason` and message. The action writes the
+results file on every exit path. Outputs count files, with the selected count
+equal to published, already-present, failed and not-attempted files;
+for a dry run, `dry_run_count` equals `selected_count` instead.
 
-After a failed upload, the CLI does not list the files it uploaded, so
-`publication_count` and `published_files` describe the selected files
-the repository holds with identical content. That may include files an
-earlier run uploaded, and `publication_count` always equals the length
-of `published_files`. `failed_count` and `failed_files` describe the
-selected files the repository lacks, or holds with different content.
-A re-run whose files are all present still fails without Delete
-permission (see [Token permissions](#token-permissions)); its error
-says so, and `failed_count` is 0.
+The action attempts every selected file and fails the step if any item
+fails. A run-level failure before uploads marks the selection
+`not_attempted`. An empty selection fails. An identical re-run succeeds
+with outcome `already_present` and does not upload those files.
 
 ## Compared with nexus-publish-action
 
@@ -213,37 +245,26 @@ where the concept exists in both. These differ on purpose:
 
 - No `permit_fail` or `fail_fast`: a release must not pass with a
   partial upload, so any failed file fails the step.
-- No `file_pattern`: the whole Maven tree uploads, minus checksum files.
-- No `upload_attempts` or `retry_delay` inputs: each file gets the
-  Nexus defaults, 4 attempts 2 seconds apart.
+- `file_pattern` selects matching filenames; Maven checksum files remain
+  excluded while generic uploads include them.
+- No `upload_attempts` or `retry_delay` inputs: requests use four
+  attempts with 2, 4 and 8 seconds between retries.
 - No staging inputs; see [No staging](#no-staging).
 
 ## Notes
 
-- A live run installs JFrog CLI 2.133.0 through `jfrog/setup-jfrog-cli`;
-  a runner with a blocking egress policy must allow `releases.jfrog.io`,
-  `releases-cdn.jfrog.io` (it redirects there) and the `artifactory_url`
-  host.
-- The action configures the CLI in a private, temporary home and names
-  its server on every call. It never uses, changes or removes a server
-  the job configured earlier, and passes the token on stdin, not the
-  command line. The job's `JF_URL`, `JF_USER`, `JF_PASSWORD`,
-  `JF_ACCESS_TOKEN` and `JF_ENV_*` variables neither reach the upload
-  nor change the job's CLI configuration.
-- Setting up the CLI changes the rest of the caller's job:
-  `setup-jfrog-cli` puts `jf` 2.133.0 on the job's `PATH` and exports
-  about 15 `JFROG_CLI_*` variables, build-info ones such as
-  `JFROG_CLI_BUILD_NAME` and `JFROG_CLI_BUILD_NUMBER` included. The
-  action's own upload ignores them. A later step that runs `jf` itself
-  inherits both, and should configure and name its own server, as the
-  "Configure JFrog CLI for checks" step in `testing.yaml` does. The
-  action writes no JFrog command summary to the job.
+- The action uses Python 3.12 and the standard library. It does not
+  install `jf`, export `JFROG_CLI_*` variables or otherwise change the
+  caller's job environment. It needs egress to the configured
+  `artifactory_url` but not to `releases.jfrog.io`.
+- The action ignores the caller's `JF_*` and `JFROG_CLI_*` variables.
 - `scripts/publish.sh` runs on Bash 3.2 or later with GNU or BSD tools,
-  including macOS `/bin/bash`.
-- Test locally with `bash tests/test_publish.sh`, which runs the script
-  against a fake `jf`, and `bash tests/test_cli.sh`, which runs the real
-  JFrog CLI against a loopback HTTPS server; the latter needs `jf`,
-  `jq`, `openssl` and `python3`.
+  including macOS `/bin/bash`; it remains for its separate cleanup
+  issue and is no longer called by the action.
+- Test locally with
+  `python3 -m unittest discover -s tests -p 'test_*.py'`. The legacy
+  `bash tests/test_publish.sh` and `bash tests/test_cli.sh` checks still
+  exercise the unchanged shell publisher and real JFrog CLI.
 - The live upload test in `testing.yaml` runs when the repository sets
   the `ARTIFACTORY_URL` and `ARTIFACTORY_REPOSITORY` repository
   variables, plus the `ARTIFACTORY_ACCESS_TOKEN` secret in the

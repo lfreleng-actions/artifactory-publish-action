@@ -5,108 +5,25 @@
 from __future__ import annotations
 
 import hashlib
-import http.server
 import json
 import os
 import pathlib
-import ssl
 import subprocess
 import tempfile
-import threading
 import unittest
 from typing import ClassVar, cast, final, override
-from urllib.parse import urlsplit
+
+from tests.artifactory_rest_fixture import ArtifactoryFixture, ArtifactoryHandler
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PUBLISHER = ROOT / "scripts" / "publish.py"
 
 
 @final
-class ArtifactoryHandler(http.server.BaseHTTPRequestHandler):
-    """A small HTTPS Artifactory API stand-in."""
-
-    requests: ClassVar[list[dict[str, object]]] = []
-    stored: ClassVar[dict[str, bytes]] = {}
-    repository: ClassVar[dict[str, str]] = {
-        "rclass": "local",
-        "packageType": "maven",
-    }
-    repository_missing: ClassVar[bool] = False
-    status_queues: ClassVar[dict[str, list[int]]] = {}
-
-    def _record(self, body: bytes = b"") -> None:
-        self.requests.append(
-            {
-                "method": self.command,
-                "path": self.path,
-                "authorization": self.headers.get("Authorization", ""),
-                "headers": dict(self.headers.items()),
-                "body": body,
-            }
-        )
-
-    def _send(self, status: int, value: object = None) -> None:
-        body = b"" if value is None else json.dumps(value).encode()
-        self.send_response(status)
-        if body:
-            self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if body:
-            _ = self.wfile.write(body)
-
-    def do_GET(self) -> None:  # noqa: N802
-        self._record()
-        path = urlsplit(self.path).path
-        if path == "/artifactory/api/repositories/repo":
-            if self.repository_missing:
-                self._send(404, {"errors": []})
-            else:
-                self._send(200, self.repository)
-            return
-        if path.startswith("/artifactory/api/storage/repo/"):
-            target = "/artifactory/repo/" + path.removeprefix(
-                "/artifactory/api/storage/repo/"
-            )
-            content = self.stored.get(target)
-            if content is None:
-                self._send(404, {"errors": []})
-            else:
-                self._send(
-                    200,
-                    {
-                        "checksums": {
-                            "sha256": hashlib.sha256(content).hexdigest(),
-                        }
-                    },
-                )
-            return
-        self._send(404, {"errors": []})
-
-    def do_PUT(self) -> None:  # noqa: N802
-        length = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(length)
-        self._record(body)
-        queue = self.status_queues.get("PUT", [])
-        status = queue.pop(0) if queue else 201
-        if status in (200, 201):
-            self.stored[urlsplit(self.path).path] = body
-        self._send(status, {"ok": True} if status < 400 else {"errors": []})
-
-    @override
-    def log_message(self, format: str, *args: object) -> None:
-        """Keep unittest output quiet."""
-
-
-@final
 class RestPublisherTests(unittest.TestCase):
     """Exercise publisher behavior against a local TLS server."""
 
-    server: ClassVar[http.server.ThreadingHTTPServer]
-    server_thread: ClassVar[threading.Thread]
-    url: ClassVar[str]
-    tls_dir: ClassVar[tempfile.TemporaryDirectory[str]]
-    cert: ClassVar[pathlib.Path]
+    fixture: ClassVar[ArtifactoryFixture]
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -121,50 +38,12 @@ class RestPublisherTests(unittest.TestCase):
     @classmethod
     @override
     def setUpClass(cls) -> None:
-        cls.tls_dir = tempfile.TemporaryDirectory(dir=ROOT / "tests")
-        tls_path = pathlib.Path(cls.tls_dir.name)
-        cls.cert = tls_path / "cert.pem"
-        key = tls_path / "key.pem"
-        _ = subprocess.run(
-            [
-                "openssl",
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "1",
-                "-subj",
-                "/CN=127.0.0.1",
-                "-addext",
-                "subjectAltName=IP:127.0.0.1",
-                "-keyout",
-                str(key),
-                "-out",
-                str(cls.cert),
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        cls.server = http.server.ThreadingHTTPServer(
-            ("127.0.0.1", 0), ArtifactoryHandler
-        )
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cls.cert, key)
-        cls.server.socket = context.wrap_socket(cls.server.socket, server_side=True)
-        cls.url = f"https://127.0.0.1:{cls.server.server_address[1]}"
-        cls.server_thread = threading.Thread(target=cls.server.serve_forever)
-        cls.server_thread.start()
+        cls.fixture = ArtifactoryFixture(ROOT / "tests")
 
     @classmethod
     @override
     def tearDownClass(cls) -> None:
-        cls.server.shutdown()
-        cls.server.server_close()
-        cls.server_thread.join()
-        cls.tls_dir.cleanup()
+        cls.fixture.close()
 
     @override
     def setUp(self) -> None:
@@ -193,7 +72,7 @@ class RestPublisherTests(unittest.TestCase):
         env = os.environ.copy()
         env.update(
             {
-                "INPUT_ARTIFACTORY_URL": self.url,
+                "INPUT_ARTIFACTORY_URL": self.fixture.url,
                 "INPUT_REPOSITORY_NAME": "repo",
                 "INPUT_FILES_PATH": str(self.source),
                 "INPUT_ACCESS_TOKEN": "test-token",
@@ -206,7 +85,7 @@ class RestPublisherTests(unittest.TestCase):
                 "GITHUB_OUTPUT": str(self.output),
                 "GITHUB_STEP_SUMMARY": str(self.summary),
                 "RUNNER_TEMP": str(self.temp_path),
-                "SSL_CERT_FILE": str(self.cert),
+                "SSL_CERT_FILE": str(self.fixture.cert),
             }
         )
         env.update(overrides)
@@ -288,9 +167,11 @@ class RestPublisherTests(unittest.TestCase):
             {"INPUT_ARTIFACTORY_URL": "https://bad..host"},
             {"INPUT_ARTIFACTORY_URL": "https://-bad.host"},
             {"INPUT_ACCESS_TOKEN": "bad\u200btoken"},
+            {"INPUT_ARTIFACTORY_URL": "https://example.test:99999"},
             {"INPUT_REPOSITORY_NAME": "../bad"},
             {"INPUT_UPLOAD_PATH": "/absolute"},
             {"INPUT_UPLOAD_PATH": "one/../two"},
+            {"INPUT_UPLOAD_PATH": "org//path"},
             {"INPUT_REPOSITORY_FORMAT": "helm"},
             {"INPUT_IF_EXISTS": "sometimes"},
             {"INPUT_SUMMARY": "maybe"},
@@ -329,6 +210,15 @@ class RestPublisherTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(ArtifactoryHandler.requests, [])
         (self.source / "link").unlink()
+        directory_link = self.temp_path / "linked-directory"
+        directory_link.symlink_to(self.source, target_is_directory=True)
+        (self.source / "directory-link").symlink_to(
+            directory_link, target_is_directory=True
+        )
+        result = self.run_publisher()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(ArtifactoryHandler.requests, [])
+        (self.source / "directory-link").unlink()
         _ = (self.source / "bad\nname").write_text("bad", encoding="utf-8")
         result = self.run_publisher()
         self.assertNotEqual(result.returncode, 0)
@@ -416,6 +306,12 @@ class RestPublisherTests(unittest.TestCase):
         self.assertEqual(self.outputs()["selected_count"], "1")
         self.assertEqual(self.result_items()[0]["outcome"], "previewed")
         self.assert_counts_consistent()
+        self.assertEqual(
+            self.outputs()["results"],
+            pathlib.Path(self.outputs()["results_path"])
+            .read_text(encoding="utf-8")
+            .strip(),
+        )
         self.assertIn("Outcome: **previewed**", self.summary.read_text())
 
     def test_empty_selection_fails_and_sets_outputs(self) -> None:
@@ -547,6 +443,7 @@ class RestPublisherTests(unittest.TestCase):
         self.assertEqual(result.stdout.count("test-token"), 1)
         self.assertTrue(result.stdout.startswith("::add-mask::test-token\n"))
         output = self.output.read_text(encoding="utf-8")
+        self.assertNotIn("test-token", output)
         self.assertNotIn("\n::warning::not-a-command.txt", output)
         self.assertEqual(self.result_items()[0]["path"], name)
 
