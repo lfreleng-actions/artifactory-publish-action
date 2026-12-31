@@ -18,6 +18,7 @@ from tests.artifactory_rest_fixture import (
     ArtifactoryFixture,
     ArtifactoryHandler,
     ConnectProxyFixture,
+    make_server_tls,
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -30,6 +31,8 @@ class RestPublisherTests(unittest.TestCase):
 
     fixture: ClassVar[ArtifactoryFixture]
     proxy: ClassVar[ConnectProxyFixture]
+    tls_proxy: ClassVar[ConnectProxyFixture]
+    tls_proxy_trust: ClassVar[pathlib.Path]
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -45,13 +48,21 @@ class RestPublisherTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         cls.fixture = ArtifactoryFixture(ROOT / "tests")
-        cls.proxy = ConnectProxyFixture(
-            ("127.0.0.1", cls.fixture.server.server_address[1])
+        target = ("127.0.0.1", cls.fixture.server.server_address[1])
+        cls.proxy = ConnectProxyFixture(target)
+        proxy_certs = cls.fixture.cert.parent / "proxy"
+        proxy_certs.mkdir()
+        tls_context, proxy_cert = make_server_tls(proxy_certs, "DNS:localhost")
+        cls.tls_proxy_trust = proxy_certs / "trusted.pem"
+        _ = cls.tls_proxy_trust.write_bytes(
+            cls.fixture.cert.read_bytes() + proxy_cert.read_bytes()
         )
+        cls.tls_proxy = ConnectProxyFixture(target, tls_context)
 
     @classmethod
     @override
     def tearDownClass(cls) -> None:
+        cls.tls_proxy.close()
         cls.proxy.close()
         cls.fixture.close()
 
@@ -269,6 +280,65 @@ class RestPublisherTests(unittest.TestCase):
             )
         )
         self.assertEqual(len(ArtifactoryHandler.requests), 3)
+
+    def test_publish_through_tls_connect_proxy(self) -> None:
+        self.tls_proxy.server.requests.clear()
+        content = b"jar-content" * 10000
+        _ = (self.source / "artifact.jar").write_bytes(content)
+        proxy_url = self.tls_proxy.url.replace(
+            "127.0.0.1", "proxy-user:proxy-pass@localhost", 1
+        )
+        result = self.run_publisher(
+            HTTPS_PROXY="",
+            https_proxy=proxy_url,
+            ALL_PROXY="",
+            all_proxy="",
+            NO_PROXY="",
+            no_proxy="",
+            SSL_CERT_FILE=str(self.tls_proxy_trust),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.tls_proxy.server.requests), 3)
+        for connect_request in self.tls_proxy.server.requests:
+            self.assertIn(
+                b"Proxy-Authorization: Basic cHJveHktdXNlcjpwcm94eS1wYXNz\r\n",
+                connect_request,
+            )
+            self.assertNotIn(b"Bearer test-token", connect_request)
+        for request in ArtifactoryHandler.requests:
+            self.assertEqual(request["authorization"], "Bearer test-token")
+            self.assertNotIn(
+                "Proxy-Authorization", cast(dict[str, str], request["headers"])
+            )
+        self.assertEqual(
+            ArtifactoryHandler.stored,
+            {"/artifactory/repo/artifact.jar": content},
+        )
+
+    def test_tls_connect_proxy_verifies_both_hostnames(self) -> None:
+        for endpoint in ("proxy", "origin"):
+            with self.subTest(endpoint=endpoint):
+                self.tls_proxy.server.requests.clear()
+                proxy_url, origin_url = self.tls_proxy.url, self.fixture.url
+                if endpoint == "origin":
+                    proxy_url = proxy_url.replace("127.0.0.1", "localhost", 1)
+                    origin_url = origin_url.replace("127.0.0.1", "localhost", 1)
+                result = self.run_publisher(
+                    HTTPS_PROXY=proxy_url,
+                    https_proxy="",
+                    ALL_PROXY=proxy_url,
+                    all_proxy=proxy_url,
+                    NO_PROXY="",
+                    no_proxy="",
+                    INPUT_ARTIFACTORY_URL=origin_url,
+                    SSL_CERT_FILE=str(self.tls_proxy_trust),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("certificate verify failed", result.stderr)
+                self.assertEqual(ArtifactoryHandler.requests, [])
+                self.assertEqual(
+                    bool(self.tls_proxy.server.requests), endpoint == "origin"
+                )
 
     def test_no_proxy_bypasses_https_proxy(self) -> None:
         self.proxy.server.requests.clear()

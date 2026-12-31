@@ -275,9 +275,13 @@ where the concept exists in both. These differ on purpose:
 - The action uses Python 3.12 and the standard library. It does not
   install `jf`, export `JFROG_CLI_*` variables or otherwise change the
   caller's job environment. It needs egress to the configured
-  `artifactory_url` directly or through an HTTP CONNECT proxy. For HTTPS
-  requests it honors `HTTPS_PROXY`/`https_proxy` and
-  `ALL_PROXY`/`all_proxy`, except hosts matched by `NO_PROXY`/`no_proxy`.
+  `artifactory_url` directly or through a CONNECT proxy. Set
+  `HTTPS_PROXY`/`https_proxy` to an `http://` or `https://` proxy URL
+  in the job or step environment. `ALL_PROXY`/`all_proxy` is the
+  fallback; `NO_PROXY`/`no_proxy` bypasses the proxy for matching hosts.
+  For an `https://` proxy, the action verifies both the proxy and
+  Artifactory certificates using Python's default trust store. To use
+  private CAs, set `SSL_CERT_FILE` to a CA bundle that trusts both.
   It does not need egress to `releases.jfrog.io`.
 - The action ignores the caller's `JF_*` and `JFROG_CLI_*` variables.
 - `scripts/publish.sh` runs on Bash 3.2 or later with GNU or BSD tools,
