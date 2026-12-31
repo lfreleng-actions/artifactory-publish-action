@@ -281,7 +281,6 @@ class RestPublisherTests(unittest.TestCase):
         )
         self.assertEqual(len(ArtifactoryHandler.requests), 3)
 
-    @unittest.expectedFailure
     def test_publish_through_tls_connect_proxy(self) -> None:
         self.tls_proxy.server.requests.clear()
         content = b"jar-content" * 10000
@@ -316,7 +315,6 @@ class RestPublisherTests(unittest.TestCase):
             {"/artifactory/repo/artifact.jar": content},
         )
 
-    @unittest.expectedFailure
     def test_tls_connect_proxy_verifies_both_hostnames(self) -> None:
         for endpoint in ("proxy", "origin"):
             with self.subTest(endpoint=endpoint):
