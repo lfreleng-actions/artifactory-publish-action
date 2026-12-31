@@ -10,6 +10,7 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import time
 import unittest
 from typing import ClassVar, cast, final, override
 
@@ -60,6 +61,10 @@ class RestPublisherTests(unittest.TestCase):
         ArtifactoryHandler.repository = {"rclass": "local", "packageType": "maven"}
         ArtifactoryHandler.repository_missing = False
         ArtifactoryHandler.status_queues = {}
+        ArtifactoryHandler.omit_sha256 = False
+        ArtifactoryHandler.drop_put_response = False
+        ArtifactoryHandler.response_delay = 0
+        ArtifactoryHandler.response_trickle_delay = 0
 
     @override
     def tearDown(self) -> None:
@@ -158,6 +163,33 @@ class RestPublisherTests(unittest.TestCase):
             + int(outputs["failed_count"])
             + int(outputs["dry_run_count"]),
         )
+        required_fields = {
+            "id",
+            "source",
+            "destination",
+            "outcome",
+            "digest",
+            "reason",
+            "detail",
+        }
+        for item in items:
+            self.assertEqual(set(item), required_fields)
+            self.assertNotIn("path", item)
+            self.assertNotIn("message", item)
+            if item["outcome"] == "already_present":
+                self.assertEqual(item["reason"], "exists_identical")
+            if item["reason"] is not None:
+                self.assertIn(
+                    item["reason"],
+                    {
+                        "exists_identical",
+                        "exists_different",
+                        "run_stopped",
+                        "transfer_failed",
+                        "rejected",
+                        "remote_state_unknown",
+                    },
+                )
 
     def test_validation_rejects_bad_inputs_before_network(self) -> None:
         cases = (
@@ -274,7 +306,7 @@ class RestPublisherTests(unittest.TestCase):
         result = self.run_publisher(INPUT_DRY_RUN="true")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
-            [item["path"] for item in self.result_items()],
+            [item["source"] for item in self.result_items()],
             ["artifact.jar", "signature.asc"],
         )
         self.assertEqual(self.outputs()["outcome"], "previewed")
@@ -283,7 +315,7 @@ class RestPublisherTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
-            [item["path"] for item in self.result_items()],
+            [item["source"] for item in self.result_items()],
             [
                 "artifact.jar",
                 "artifact.jar.md5",
@@ -313,12 +345,38 @@ class RestPublisherTests(unittest.TestCase):
             .strip(),
         )
         self.assertIn("Outcome: **previewed**", self.summary.read_text())
+        summary_text = self.summary.read_text()
+        self.assertIn(
+            f"Target: <code>{self.fixture.url}/artifactory/repo</code>",
+            summary_text,
+        )
+        self.assertIn("Mode: **preview**", summary_text)
+        self.assertIn("Not attempted files: 0", summary_text)
+        self.assertIn("Previewed files: 1", summary_text)
+
+    def test_validation_failure_writes_requested_failure_summary(self) -> None:
+        result = self.run_publisher(
+            INPUT_ACCESS_TOKEN="",
+            INPUT_SUMMARY="true",
+            INPUT_UPLOAD_PATH="org/team",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        summary_text = self.summary.read_text(encoding="utf-8")
+        self.assertIn(
+            f"Target: <code>{self.fixture.url}/artifactory/repo/org/team</code>",
+            summary_text,
+        )
+        self.assertIn("Mode: **live**", summary_text)
+        self.assertIn("Selected files: 0", summary_text)
+        self.assertIn("Not attempted files: 0", summary_text)
+        self.assertIn("Previewed files: 0", summary_text)
+        self.assertIn("Failed files: 0", summary_text)
 
     def test_empty_selection_fails_and_sets_outputs(self) -> None:
         result = self.run_publisher(INPUT_FILE_PATTERN="*.pom")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(ArtifactoryHandler.requests, [])
-        self.assertEqual(self.outputs()["outcome"], "failure")
+        self.assertEqual(self.outputs()["outcome"], "failed")
         self.assertEqual(self.outputs()["selected_count"], "0")
 
     def test_repository_missing_or_wrong_type_stops_before_upload(self) -> None:
@@ -330,7 +388,7 @@ class RestPublisherTests(unittest.TestCase):
             ArtifactoryHandler.requests = []
             ArtifactoryHandler.repository_missing = missing
             ArtifactoryHandler.repository = metadata
-            result = self.run_publisher()
+            result = self.run_publisher(INPUT_SUMMARY="true")
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(
                 any(
@@ -340,6 +398,10 @@ class RestPublisherTests(unittest.TestCase):
             )
             self.assertEqual(self.outputs()["not_attempted_count"], "1")
             self.assertEqual(self.result_items()[0]["outcome"], "not_attempted")
+            self.assertIn(
+                "Not attempted files: 1",
+                self.summary.read_text(encoding="utf-8"),
+            )
 
     def test_identical_and_different_existing_files_obey_all_policies(self) -> None:
         target = "/artifactory/repo/artifact.jar"
@@ -369,6 +431,350 @@ class RestPublisherTests(unittest.TestCase):
                     "sha256:" + hashlib.sha256(local).hexdigest(),
                 )
             self.assert_counts_consistent()
+
+    def test_partial_outcome_reports_successes_and_failures(self) -> None:
+        _ = (self.source / "second.jar").write_bytes(b"second")
+        ArtifactoryHandler.stored = {"/artifactory/repo/artifact.jar": b"different"}
+        result = self.run_publisher()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.outputs()["outcome"], "partial")
+        self.assertEqual(self.outputs()["publication_count"], "1")
+        self.assertEqual(self.outputs()["failed_count"], "1")
+        self.assert_counts_consistent()
+
+    def test_overwrite_does_not_require_remote_sha256(self) -> None:
+        ArtifactoryHandler.stored = {"/artifactory/repo/artifact.jar": b"older-content"}
+        ArtifactoryHandler.omit_sha256 = True
+        result = self.run_publisher(INPUT_IF_EXISTS="overwrite")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.result_items()[0]["outcome"], "published")
+
+    def test_uncertain_upload_is_reconciled_before_retry(self) -> None:
+        ArtifactoryHandler.drop_put_response = True
+        result = self.run_publisher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs()["outcome"], "published")
+        self.assertEqual(
+            sum(request["method"] == "PUT" for request in ArtifactoryHandler.requests),
+            1,
+        )
+        self.assertEqual(self.result_items()[0]["outcome"], "published")
+
+    def test_uncertain_upload_with_unavailable_checksum_is_not_retried(self) -> None:
+        ArtifactoryHandler.drop_put_response = True
+        ArtifactoryHandler.omit_sha256 = True
+        result = self.run_publisher()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(
+            sum(request["method"] == "PUT" for request in ArtifactoryHandler.requests),
+            1,
+        )
+        item = self.result_items()[0]
+        self.assertEqual(item["outcome"], "failed")
+        self.assertEqual(item["reason"], "remote_state_unknown")
+
+    def test_non_utf8_filename_is_encoded_as_original_filesystem_bytes(self) -> None:
+        encoded_path = os.fsencode(self.source) + b"/bad-\xff.jar"
+        descriptor = os.open(encoded_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            _ = os.write(descriptor, b"non-utf8")
+        finally:
+            os.close(descriptor)
+        result = self.run_publisher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        upload = next(
+            request["path"]
+            for request in ArtifactoryHandler.requests
+            if request["method"] == "PUT" and "bad-%FF" in str(request["path"])
+        )
+        self.assertIsInstance(upload, str)
+        self.assertIn("bad-%FF.jar", str(upload))
+        result_sources = [item["source"] for item in self.result_items()]
+        self.assertIn(os.fsdecode(b"bad-\xff.jar"), result_sources)
+
+    def test_inline_results_respect_combined_utf16_output_budget(self) -> None:
+        for index in range(1300):
+            name = f"{index:04d}" + "x" * 150
+            (self.source / name).touch()
+        result = self.run_publisher(INPUT_DRY_RUN="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = self.outputs()
+        results_json = (
+            pathlib.Path(outputs["results_path"]).read_text(encoding="utf-8").strip()
+        )
+        self.assertEqual(outputs["selected_count"], "1301")
+        self.assertEqual(outputs["results"], "")
+        self.assertLess(len(results_json.encode("utf-8")), 1_000_000)
+        combined_output_size = sum(
+            len(f"{key}={value}\n".encode("utf-16-le"))
+            for key, value in {**outputs, "results": results_json}.items()
+        )
+        self.assertGreater(combined_output_size, 1_000_000)
+
+    def test_request_has_an_overall_deadline(self) -> None:
+        ArtifactoryHandler.response_delay = 0.2
+        program = """
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+sys.path.insert(0, sys.argv[1])
+import publish_rest
+
+url = sys.argv[2]
+parsed = urlsplit(url)
+publish_rest.REQUEST_DEADLINE_SECONDS = 0.05
+publish_rest.RETRY_ATTEMPTS = 1
+client = publish_rest.RestClient(
+    publish_rest.Config(
+        url=url,
+        host=parsed.hostname or "",
+        port=parsed.port or 443,
+        base_path="",
+        repository="repo",
+        source=Path(sys.argv[3]),
+        upload_path="",
+        dry_run=False,
+        token="test-token",
+        repository_format="maven",
+        file_pattern="*",
+        if_exists="skip_identical",
+        summary=False,
+    )
+)
+try:
+    client.request("GET", "api/repositories/repo")
+except publish_rest.RequestFailure:
+    raise SystemExit(0)
+raise SystemExit(1)
+"""
+        env = os.environ.copy()
+        env["SSL_CERT_FILE"] = str(self.fixture.cert)
+        started = time.monotonic()
+        result = subprocess.run(
+            [
+                "python3",
+                "-c",
+                program,
+                str(ROOT / "scripts"),
+                self.fixture.url,
+                str(self.source),
+            ],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_request_deadline_interrupts_a_trickling_response(self) -> None:
+        ArtifactoryHandler.response_trickle_delay = 0.03
+        program = """
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+sys.path.insert(0, sys.argv[1])
+import publish_rest
+
+url = sys.argv[2]
+parsed = urlsplit(url)
+publish_rest.REQUEST_DEADLINE_SECONDS = 0.15
+publish_rest.RETRY_ATTEMPTS = 1
+client = publish_rest.RestClient(
+    publish_rest.Config(
+        url=url,
+        host=parsed.hostname or "",
+        port=parsed.port or 443,
+        base_path="",
+        repository="repo",
+        source=Path(sys.argv[3]),
+        upload_path="",
+        dry_run=False,
+        token="test-token",
+        repository_format="maven",
+        file_pattern="*",
+        if_exists="skip_identical",
+        summary=False,
+    )
+)
+try:
+    client.request("GET", "api/repositories/repo")
+except publish_rest.RequestFailure:
+    raise SystemExit(0)
+raise SystemExit(1)
+"""
+        env = os.environ.copy()
+        env["SSL_CERT_FILE"] = str(self.fixture.cert)
+        started = time.monotonic()
+        result = subprocess.run(
+            [
+                "python3",
+                "-c",
+                program,
+                str(ROOT / "scripts"),
+                self.fixture.url,
+                str(self.source),
+            ],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_client_error_with_trickling_body_is_not_retried(self) -> None:
+        ArtifactoryHandler.status_queues = {"PUT": [400]}
+        ArtifactoryHandler.response_trickle_delay = 0.1
+        program = """
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+sys.path.insert(0, sys.argv[1])
+import publish_rest
+
+url = sys.argv[2]
+parsed = urlsplit(url)
+source = Path(sys.argv[3])
+publish_rest.SOCKET_TIMEOUT_SECONDS = 0.05
+publish_rest.RETRY_ATTEMPTS = 4
+publish_rest.RETRY_DELAYS = (0, 0, 0)
+client = publish_rest.RestClient(
+    publish_rest.Config(
+        url=url,
+        host=parsed.hostname or "",
+        port=parsed.port or 443,
+        base_path="",
+        repository="repo",
+        source=source.parent,
+        upload_path="",
+        dry_run=False,
+        token="test-token",
+        repository_format="maven",
+        file_pattern="*",
+        if_exists="skip_identical",
+        summary=False,
+    )
+)
+checksums = client._checksums(source)
+response = client.request(
+    "PUT",
+    "repo/artifact.jar",
+    body_path=source,
+    checksums=checksums,
+    reconcile_upload=("api/storage/repo/artifact.jar", checksums["sha256"]),
+)
+raise SystemExit(0 if response.status == 400 else 1)
+"""
+        env = os.environ.copy()
+        env["SSL_CERT_FILE"] = str(self.fixture.cert)
+        result = subprocess.run(
+            [
+                "python3",
+                "-c",
+                program,
+                str(ROOT / "scripts"),
+                self.fixture.url,
+                str(self.source / "artifact.jar"),
+            ],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            sum(request["method"] == "PUT" for request in ArtifactoryHandler.requests),
+            1,
+        )
+        self.assertFalse(
+            any(
+                request["method"] == "GET" and "/api/storage/" in str(request["path"])
+                for request in ArtifactoryHandler.requests
+            )
+        )
+
+    def test_early_client_rejection_after_send_failure_is_not_retried(self) -> None:
+        program = """
+import sys
+from pathlib import Path
+from unittest import mock
+from urllib.parse import urlsplit
+
+sys.path.insert(0, sys.argv[1])
+import publish_rest
+
+url = sys.argv[2]
+source = Path(sys.argv[3])
+parsed = urlsplit(url)
+client = publish_rest.RestClient(
+    publish_rest.Config(
+        url=url,
+        host=parsed.hostname or "",
+        port=parsed.port or 443,
+        base_path="",
+        repository="repo",
+        source=source.parent,
+        upload_path="",
+        dry_run=False,
+        token="test-token",
+        repository_format="maven",
+        file_pattern="*",
+        if_exists="skip_identical",
+        summary=False,
+    )
+)
+connection = mock.MagicMock()
+connection.sock = None
+response = mock.MagicMock()
+response.status = 403
+connection.getresponse.return_value = response
+with mock.patch(
+    "publish_rest.http.client.HTTPSConnection", return_value=connection
+) as constructor:
+    with mock.patch.object(
+        client, "_send_body", side_effect=BrokenPipeError("early rejection")
+    ):
+        checksums = client._checksums(source)
+        result = client.request(
+            "PUT",
+            "repo/artifact.jar",
+            body_path=source,
+            checksums=checksums,
+            reconcile_upload=(
+                "api/storage/repo/artifact.jar",
+                checksums["sha256"],
+            ),
+        )
+if result.status != 403:
+    raise SystemExit(f"expected HTTP 403, got {result.status}")
+if constructor.call_count != 1 or connection.getresponse.call_count != 1:
+    raise SystemExit("the rejected upload was retried or reconciled")
+if response.read.called:
+    raise SystemExit("the rejected response body was read")
+"""
+        result = subprocess.run(
+            [
+                "python3",
+                "-c",
+                program,
+                str(ROOT / "scripts"),
+                self.fixture.url,
+                str(self.source / "artifact.jar"),
+            ],
+            cwd=ROOT,
+            env=os.environ.copy(),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_upload_sends_bearer_and_all_checksum_headers(self) -> None:
         result = self.run_publisher()
@@ -445,7 +851,7 @@ class RestPublisherTests(unittest.TestCase):
         output = self.output.read_text(encoding="utf-8")
         self.assertNotIn("test-token", output)
         self.assertNotIn("\n::warning::not-a-command.txt", output)
-        self.assertEqual(self.result_items()[0]["path"], name)
+        self.assertEqual(self.result_items()[0]["source"], name)
 
     def test_outputs_are_written_on_failure_and_counts_match_items(self) -> None:
         ArtifactoryHandler.repository_missing = True

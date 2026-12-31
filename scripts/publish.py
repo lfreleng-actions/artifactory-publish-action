@@ -36,6 +36,8 @@ class Publisher:
         self.config: Config | None = None
         self.client: RestClient | None = None
         self.error: str | None = None
+        self.summary_enabled: bool = True
+        self.summary_mode: str = "live"
 
     @staticmethod
     def _input(name: str, default: str = "") -> str:
@@ -73,8 +75,30 @@ class Publisher:
         ]
         self.error = message
 
+    def _publish_selected_files(self) -> None:
+        if self.client is None:
+            raise PublishError("publisher client is not initialized")
+        for item in self.selected:
+            try:
+                self.results.append(self.client.publish_file(item))
+            except (PublishError, OSError) as exc:
+                reason = (
+                    "remote_state_unknown"
+                    if isinstance(exc, RemoteStateUnknown)
+                    else "transfer_failed"
+                )
+                self.results.append(
+                    ItemResult(
+                        item.relative,
+                        "failed",
+                        reason=reason,
+                        detail=str(exc),
+                    )
+                )
+
     def run(self) -> int:
         """Run the action, writing outputs on success and handled failures."""
+        self._read_summary_options()
         try:
             self.config = self.validate()
             self.selected = self.select(self.config)
@@ -90,23 +114,7 @@ class Publisher:
                 except (PublishError, OSError) as exc:
                     self._mark_not_attempted(str(exc))
                 else:
-                    for item in self.selected:
-                        try:
-                            self.results.append(self.client.publish_file(item))
-                        except (PublishError, OSError) as exc:
-                            reason = (
-                                "remote_state_unknown"
-                                if isinstance(exc, RemoteStateUnknown)
-                                else "transfer_failed"
-                            )
-                            self.results.append(
-                                ItemResult(
-                                    item.relative,
-                                    "failed",
-                                    reason=reason,
-                                    detail=str(exc),
-                                )
-                            )
+                    self._publish_selected_files()
         except (PublishError, OSError) as exc:
             self.error = str(exc)
 
@@ -227,7 +235,7 @@ class Publisher:
                 _ = output.write(f"{key}={value}\n")
 
     def _write_summary(self) -> None:
-        if self.config is None or not self.config.summary:
+        if not self.summary_enabled:
             return
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
         if not summary_path:
@@ -236,17 +244,51 @@ class Publisher:
         already_present = sum(
             item.outcome == "already_present" for item in self.results
         )
+        not_attempted = sum(item.outcome == "not_attempted" for item in self.results)
+        previewed = sum(item.outcome == "previewed" for item in self.results)
         failed = sum(item.outcome == "failed" for item in self.results)
         summary = (
             "## Artifactory publish\n\n"
             f"- Outcome: **{self._outcome()}**\n"
+            f"- Target: <code>{self._summary_target()}</code>\n"
+            f"- Mode: **{self.summary_mode}**\n"
             f"- Selected files: {len(self.selected)}\n"
             f"- Published files: {published}\n"
             f"- Already present: {already_present}\n"
+            f"- Not attempted files: {not_attempted}\n"
+            f"- Previewed files: {previewed}\n"
             f"- Failed files: {failed}\n"
         )
         with Path(summary_path).open("a", encoding="utf-8") as summary_file:
             _ = summary_file.write(summary)
+
+    def _read_summary_options(self) -> None:
+        raw_summary = self._input("summary", "true").strip().lower()
+        if raw_summary in ("true", "false"):
+            self.summary_enabled = raw_summary == "true"
+        raw_dry_run = self._input("dry_run", "false").strip().lower()
+        if raw_dry_run == "true":
+            self.summary_mode = "preview"
+        elif raw_dry_run != "false":
+            self.summary_mode = "invalid"
+
+    def _summary_target(self) -> str:
+        if self.config is None:
+            url = self._input("artifactory_url").rstrip("/")
+            repository = self._input("repository_name")
+            upload_path = self._input("upload_path").strip("/")
+        else:
+            url = self.config.url
+            repository = self.config.repository
+            upload_path = self.config.upload_path
+        destination = f"{url}/artifactory/{repository}"
+        if upload_path:
+            destination += f"/{upload_path}"
+        return (
+            html.escape(destination, quote=True)
+            .replace("\r", "&#13;")
+            .replace("\n", "&#10;")
+        )
 
 
 def main() -> int:
