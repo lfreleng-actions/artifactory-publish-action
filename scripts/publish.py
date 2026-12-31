@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import sys
@@ -14,11 +15,13 @@ OUTPUT_LIMIT_BYTES = 1_000_000
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from publish_rest import (  # noqa: E402  # pyright: ignore[reportImplicitRelativeImport]
+    RestClient,
+)
+from publish_types import (  # noqa: E402  # pyright: ignore[reportImplicitRelativeImport]
     Config,
     ItemResult,
     PublishError,
     RemoteStateUnknown,
-    RestClient,
     SelectedFile,
 )
 from publish_validation import (  # noqa: E402  # pyright: ignore[reportImplicitRelativeImport]
@@ -178,7 +181,7 @@ class Publisher:
         failed = [
             self._repository_path(item.path)
             for item in self.results
-            if item.outcome == "failed"
+            if item.outcome in ("failed", "not_attempted")
         ]
         counts = {
             "selected_count": len(self.selected),
@@ -191,7 +194,9 @@ class Publisher:
             "publication_count": sum(
                 item.outcome == "published" for item in self.results
             ),
-            "failed_count": sum(item.outcome == "failed" for item in self.results),
+            "failed_count": sum(
+                item.outcome in ("failed", "not_attempted") for item in self.results
+            ),
             "dry_run_count": sum(item.outcome == "previewed" for item in self.results),
         }
         values = {key: str(value) for key, value in counts.items()}
@@ -246,7 +251,9 @@ class Publisher:
         )
         not_attempted = sum(item.outcome == "not_attempted" for item in self.results)
         previewed = sum(item.outcome == "previewed" for item in self.results)
-        failed = sum(item.outcome == "failed" for item in self.results)
+        failed = sum(
+            item.outcome in ("failed", "not_attempted") for item in self.results
+        )
         summary = (
             "## Artifactory publish\n\n"
             f"- Outcome: **{self._outcome()}**\n"
@@ -257,7 +264,7 @@ class Publisher:
             f"- Already present: {already_present}\n"
             f"- Not attempted files: {not_attempted}\n"
             f"- Previewed files: {previewed}\n"
-            f"- Failed files: {failed}\n"
+            f"- Not uploaded files: {failed}\n"
         )
         with Path(summary_path).open("a", encoding="utf-8") as summary_file:
             _ = summary_file.write(summary)
@@ -274,13 +281,10 @@ class Publisher:
 
     def _summary_target(self) -> str:
         if self.config is None:
-            url = self._input("artifactory_url").rstrip("/")
-            repository = self._input("repository_name")
-            upload_path = self._input("upload_path").strip("/")
-        else:
-            url = self.config.url
-            repository = self.config.repository
-            upload_path = self.config.upload_path
+            return "unavailable (input validation failed)"
+        url = self.config.url
+        repository = self.config.repository
+        upload_path = self.config.upload_path
         destination = f"{url}/artifactory/{repository}"
         if upload_path:
             destination += f"/{upload_path}"

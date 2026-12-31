@@ -73,7 +73,8 @@ outputs:
     description: 'Number of files uploaded'
     value: "${{ steps.publish.outputs.publication_count }}"
   failed_count:
-    description: 'Number of files that failed to upload'
+    description: >-
+      Number of selected files not uploaded, including not attempted
     value: "${{ steps.publish.outputs.failed_count }}"
   dry_run_count:
     description: 'Number of files a dry run would upload (0 otherwise)'
@@ -82,7 +83,8 @@ outputs:
     description: 'JSON array of repository paths uploaded (live run)'
     value: "${{ steps.publish.outputs.published_files }}"
   failed_files:
-    description: 'JSON array of failed repository paths (live run)'
+    description: >-
+      JSON array of selected repository paths not uploaded (live run)
     value: "${{ steps.publish.outputs.failed_files }}"
 
 runs:

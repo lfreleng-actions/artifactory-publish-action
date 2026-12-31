@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
 
-from publish_rest import (  # pyright: ignore[reportImplicitRelativeImport]
+from publish_types import (  # pyright: ignore[reportImplicitRelativeImport]
     Config,
     PublishError,
     SelectedFile,
